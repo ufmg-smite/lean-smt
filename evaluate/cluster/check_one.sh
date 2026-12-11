@@ -66,7 +66,18 @@ pressure="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)/io.p
 io_us() { awk '/^some/ { for (i = 2; i <= NF; i++) if (sub(/^total=/, "", $i)) print $i }' "$pressure" 2>/dev/null; }
 s0=$(io_us || true)
 rc=0
-LEAN_PATH="$lean_path" "$LEAN_HOME/bin/lean" -j 1 --plugin="$so" "$driver" || rc=$?
+# Wall-clock and CPU time (user + system) of the whole Lean process, including its startup and the
+# loading of Mathlib, as `[time] total` and `[cpu] total`; the checker itself prints both times of
+# its phases, which exclude them (`[time|cpu] solve`, `reconstruct`, `kernel`). Lean's stderr goes
+# to fd 3, so that only the output of `time` lands in the file.
+exec 3>&2
+{ TIMEFORMAT='%3R %3U %3S'; time LEAN_PATH="$lean_path" "$LEAN_HOME/bin/lean" -j 1 --plugin="$so" "$driver" 2>&3 || rc=$?; } \
+  2> "$work/lean.cputime"
+read -r cr cu cs < "$work/lean.cputime" || true
+if [[ -n "${cu:-}" ]]; then
+  echo "[cpu] total: $(awk -v u="$cu" -v s="$cs" 'BEGIN { printf "%d", (u + s) * 1000 }')ms"
+  echo "[time] total: $(awk -v r="$cr" 'BEGIN { printf "%d", r * 1000 }')ms"
+fi
 s1=$(io_us || true)
 if [[ -n "$s0" && -n "$s1" ]]; then echo "[time] io_stall: $(( (s1 - s0) / 1000 ))ms"; fi
 exit "$rc"

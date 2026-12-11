@@ -1,0 +1,10 @@
+;; univariate subproblem of /barrett/scratch/benchmarks/benchmark_repos/SMT-LIB/non-incremental/QF_NRA/meti-tarski/sin/problem/7/sin-problem-7-chunk-0272.smt2 at level 1 (skoX) under [skoY -> -7]
+(set-logic QF_NRA)
+(declare-fun x () Real)
+(assert (not (>= (* (- 1) x) 0)))
+(assert (not (>= x (- 7))))
+(assert (not (>= (* x x) (/ (- 1421) 20))))
+(assert (not (>= (+ (* (- 1) x) (* (/ (- 20) 1421) (* x x x)) (* (/ 1 1421) (* x x x x x)) (* (/ (- 1) 59682) (* x x x x x x x))) 0)))
+(assert (not (>= (+ (* x x) (* (/ (- 1) 20) (* x x x x)) (* (/ 1 840) (* x x x x x x))) (/ (- 227311) 8640))))
+(assert (not (>= (+ (* (- 1) x) (* (/ (- 8640) 227311) (* x x x)) (* (/ 432 227311) (* x x x x x)) (* (/ (- 72) 1591177) (* x x x x x x x)) (* (/ 1 1591177) (* x x x x x x x x x)) (* (/ (- 1) 175029470) (* x x x x x x x x x x x))) 0)))
+(check-sat)

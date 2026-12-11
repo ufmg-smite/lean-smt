@@ -15,6 +15,10 @@ to the kernel. The three phases are timed separately and reported as
 [result] ok | error | trusted steps
 ```
 
+On Linux, each phase also reports the CPU time of the process (`[cpu] solve: <ms>`, etc.), read
+from `/proc/self/stat` (10 ms resolution): unlike the wall-clock times, it excludes the time spent
+waiting, e.g. for files on a shared filesystem.
+
 The design follows abdoo8080/lean-cpc-checker. Use it from a driver file (see
 `scripts/check_smt2.sh`, which generates one):
 
@@ -36,6 +40,26 @@ namespace Checker
 def printlnAndFlush [ToString α] (a : α) : IO Unit := do
   IO.println a
   (← IO.getStdout).flush
+
+/-- The CPU time (user + system, ms) used so far by this process, from `/proc/self/stat` (fields
+14 and 15, in clock ticks, assumed to be 100 per second as on Linux), or `none` if it cannot be
+read. -/
+def cpuMsNow : IO (Option Nat) := do
+  try
+    let stat ← IO.FS.readFile "/proc/self/stat"
+    -- the command name (field 2) is parenthesized and may contain spaces: count from after it
+    let some rest := (stat.splitOn ")").getLast? | return none
+    let fields := (rest.splitOn " ").filter (· ≠ "")
+    -- `rest` starts at field 3, so fields 14 and 15 are at indices 11 and 12
+    match fields[11]? >>= String.toNat?, fields[12]? >>= String.toNat? with
+    | some u, some s => return some ((u + s) * 10)
+    | _, _ => return none
+  catch _ => return none
+
+/-- Prints `[cpu] name: <ms>ms` when both readings are available. -/
+def printCpu (name : String) (c0 c1 : Option Nat) : IO Unit := do
+  if let (some a, some b) := (c0, c1) then
+    printlnAndFlush s!"[cpu] {name}: {b - a}ms"
 
 /-- The outcome of running cvc5 on a query. -/
 inductive SolveResult where
@@ -109,13 +133,14 @@ instance : ToString Status where
     | .error => "error"
 
 /-- Reconstructs `pf` and checks the theorem with the kernel. Returns the reconstruction time, the
-kernel time, and the status. -/
+kernel time, and the status; the CPU times of both phases are printed as `[cpu]` lines. -/
 def checkProof (pf : cvc5.Proof) (fvs : Array cvc5.Term) (native : Bool) (sturmCert : Bool := true) :
     MetaM (Nat × Nat × Status) := do
+  let c0 ← cpuMsNow
   let t0 ← IO.monoMsNow
   let r ← try
     some <$> withDeclaredFuns fvs fun names xs => do
-      let ctx : Smt.Reconstruct.Context := { userNames := names, native, sturmCert }
+      let ctx : Smt.Reconstruct.Context := { userNames := names, native, sturmCert, ruleTimes := true }
       let (_, _, type, value, mvs) ← Smt.reconstructProof pf ctx
       for mv in mvs do
         let p : Q(Prop) ← mv.getType
@@ -128,6 +153,8 @@ def checkProof (pf : cvc5.Proof) (fvs : Array cvc5.Term) (native : Bool) (sturmC
     logError m!"reconstruction: {e.toMessageData}"
     pure none
   let t1 ← IO.monoMsNow
+  let c1 ← cpuMsNow
+  printCpu "reconstruct" c0 c1
   let some (type, value, trusted) := r | return (t1 - t0, 0, .error)
   let decl := Declaration.thmDecl { name := `checked, levelParams := [], type, value }
   let env := (← getEnv).toKernelEnv
@@ -136,6 +163,7 @@ def checkProof (pf : cvc5.Proof) (fvs : Array cvc5.Term) (native : Bool) (sturmC
   -- could be floated by the compiler to its use site below.
   let r ← IO.lazyPure fun _ => env.addDecl opts decl
   let t2 ← IO.monoMsNow
+  printCpu "kernel" c1 (← cpuMsNow)
   match r with
   | .error e =>
     logError m!"kernel: {e.toMessageData (← getOptions)}"
@@ -147,9 +175,11 @@ def checkProof (pf : cvc5.Proof) (fvs : Array cvc5.Term) (native : Bool) (sturmC
 def check (path : String) (coarse := false) (native := false) (sturmCert := true)
     (solverOptions : List (String × String) := []) : Elab.Command.CommandElabM Unit := do
   let query ← IO.FS.readFile path
+  let c0 ← cpuMsNow
   let t0 ← IO.monoMsNow
   let r ← solve query coarse solverOptions
   let t1 ← IO.monoMsNow
+  printCpu "solve" c0 (← cpuMsNow)
   printlnAndFlush s!"[time] solve: {t1 - t0}ms"
   match r with
   | .error e => printlnAndFlush s!"[result] solver error: {e}"

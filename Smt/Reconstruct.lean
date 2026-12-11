@@ -26,6 +26,8 @@ structure Reconstruct.Context where
   /-- Whether to check the Sturm sequences shipped by cvc5 (with the algebraic numbers of the
       univariate coverings proofs) instead of computing them during proof checking. -/
   sturmCert : Bool := true
+  /-- Whether to print, after reconstruction, the time spent on each proof step, by rule. -/
+  ruleTimes : Bool := false
 
 structure Reconstruct.State where
   sortCache : Std.HashMap cvc5.Sort Expr := {}
@@ -34,6 +36,10 @@ structure Reconstruct.State where
   count : Nat := 0
   currAssums : Array Expr := #[]
   skippedGoals : Array MVarId := #[]
+  /-- The time (ns) spent reconstructing each proof step, excluding its premises, by rule. -/
+  ruleTimes : Std.HashMap String (Array Nat) := {}
+  /-- The time (ns) spent so far in the premises of the step being reconstructed. -/
+  premisesNs : Nat := 0
 
 abbrev ReconstructM := ReaderT Reconstruct.Context (StateT Reconstruct.State MetaM)
 
@@ -210,6 +216,20 @@ partial def reconstructProof : cvc5.Proof → ReconstructM Expr := withProofCach
 where
   go (rs : List (ProofReconstructor × Name)) (pf : cvc5.Proof) : ReconstructM Expr :=
   withTraceNode ((`smt.reconstruct.proof).str pf.getRule.toString) traceReconstructStep do
+    if !(← read).ruleTimes then
+      return ← step rs pf
+    -- the time of this step, minus the time of the (not yet cached) premises it reconstructs
+    let outer := (← get).premisesNs
+    modify fun s => { s with premisesNs := 0 }
+    let t0 ← IO.monoNanosNow
+    let e ← step rs pf
+    let elapsed := (← IO.monoNanosNow) - t0
+    modify fun s => { s with
+      ruleTimes := s.ruleTimes.alter pf.getRule.toString
+        fun ts => some ((ts.getD #[]).push (elapsed - s.premisesNs))
+      premisesNs := outer + elapsed }
+    return e
+  step (rs : List (ProofReconstructor × Name)) (pf : cvc5.Proof) : ReconstructM Expr := do
     for (r, _) in rs do
       if let some e ← r pf then
         return e
@@ -232,7 +252,14 @@ partial def reconstructProof (pf : cvc5.Proof) (ctx : Reconstruct.Context) :
   let (dfns, state) ← (pf.getArguments.toList.mapM Reconstruct.reconstructTerm).run ctx {}
   let (ps, state) ← (pf.getChildren[0]!.getArguments.toList.mapM Reconstruct.reconstructTerm).run ctx state
   let ((p : Q(Prop)), state) ← (Reconstruct.reconstructTerm (pf.getResult)).run ctx state
-  let (h, ⟨_, _, _, _, _, mvs⟩) ← (Reconstruct.reconstructProof pf).run ctx state
+  let (h, state) ← (Reconstruct.reconstructProof pf).run ctx state
+  let mvs := state.skippedGoals
+  if ctx.ruleTimes then
+    -- one line per rule: number of steps, total, and each step's time in microseconds
+    for (rule, ts) in state.ruleTimes.toArray.qsort (·.1 < ·.1) do
+      let us := ts.map (· / 1000)
+      IO.println s!"[rule] {rule}: steps={ts.size} total_ms={us.foldl (· + ·) 0 / 1000} \
+        us={",".intercalate (us.toList.map toString)}"
   if dfns.isEmpty then
     let h : Q(True → $p) ← pure h
     return (dfns, ps, p, q($h trivial), mvs.toList)
@@ -266,7 +293,8 @@ def defaultSolverOptions : List (String × String) := [
   ("proof-granularity", "dsl-rewrite"),
   ("proof-chain-m-res", "false"),
   ("nl-cov-always", "true"),
-  ("nl-cov", "true")
+  ("nl-cov", "true"),
+  ("nl-ext", "none")
 ]
 
 def runQuery (solver : cvc5.Solver) (query : String) : cvc5.Env (Array cvc5.Sort × Array cvc5.Term) := do
@@ -327,7 +355,7 @@ open Lean.Elab Tactic in
       | .ok (.sat _) => throwError "expected unsat result"
       | .ok (.unknown r) => logInfo (repr r)
       | .ok (.unsat pf _) =>
-        let (_, _, p, hp, mvs) ← reconstructProof pf ⟨(← getUserNames), {}, false, true⟩
+        let (_, _, p, hp, mvs) ← reconstructProof pf ⟨(← getUserNames), {}, false, true, false⟩
         let mv ← Tactic.getMainGoal
         let mv ← mv.assert (Name.num `s 0) p hp
         let (_, mv) ← mv.intro1

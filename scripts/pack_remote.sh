@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Pack everything needed to run the checker on a machine without elan/lake:
-# the Lean toolchain, the compiled libraries of the project and its dependencies, the cvc5
-# plugin, the checker and its scripts, and the selected benchmarks.
+# Pack everything needed to run the checker on a machine without elan/lake: the Lean toolchain
+# of this project, the compiled libraries of the project and its dependencies (the .olean files),
+# the cvc5 plugin, Checker.lean, and the scripts (scripts/ and cluster/). No benchmarks: the
+# problems are expected to be on the remote machine already.
 #   scripts/pack_remote.sh [output.tar.gz]
-# On the remote machine (same architecture, Linux x86_64):
-#   tar xzf checker.tar.gz && cd checker
-#   export LEAN_HOME=$PWD/toolchain      # or put toolchain/bin on PATH
-#   scripts/check_all.sh --base benchmarks/univariate benchmarks/univariate/list.txt > fine.csv
-#   scripts/check_all.sh --coarse --base benchmarks/univariate benchmarks/univariate/list.txt > coarse.csv
+# Build first (lake build Smt.Real Checker), so the packed libraries match the sources.
+# On the remote machine: see cluster/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$(realpath "${1:-checker.tar.gz}")"
-toolchain="$(dirname "$(dirname "$(readlink -f "$(command -v lean)")")")"
-stage="$(mktemp -d)"
+# the toolchain this project uses (elan resolves it from lean-toolchain); not elan's launcher
+toolchain="$(lean --print-prefix)"
+[[ -x "$toolchain/bin/lean" ]] || { echo "no toolchain found at $toolchain" >&2; exit 1; }
+# stage next to the output, not in /tmp (which can be a small in-memory filesystem)
+stage="$(mktemp -d "$(dirname "$out")/.pack_remote.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/checker"
-# toolchain (binaries + core oleans)
 cp -a "$toolchain" "$stage/checker/toolchain"
 # compiled libraries: only lib/lean (oleans) of each package and of the project
 for d in .lake/build/lib/lean .lake/packages/*/.lake/build/lib/lean; do
@@ -24,11 +24,9 @@ for d in .lake/build/lib/lean .lake/packages/*/.lake/build/lib/lean; do
 done
 # cvc5 plugin
 so="$(find .lake/packages/cvc5/.lake -name 'libcvc5_cvc5.so' | head -1)"
+[[ -n "$so" ]] || { echo "cvc5 plugin not found; run lake build first" >&2; exit 1; }
 mkdir -p "$stage/checker/$(dirname "$so")"
 cp -a "$so" "$stage/checker/$so"
-# checker sources (for reference), scripts, benchmarks
-cp -a Checker.lean scripts "$stage/checker/"
-mkdir -p "$stage/checker/benchmarks"
-cp -a benchmarks/univariate "$stage/checker/benchmarks/"
+cp -a Checker.lean scripts cluster "$stage/checker/"
 tar -C "$stage" -czf "$out" checker
-echo "wrote $out ($(du -sh "$out" | cut -f1))"
+echo "wrote $out ($(du -sh "$out" | cut -f1)); toolchain: $toolchain"

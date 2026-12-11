@@ -9,7 +9,7 @@ certificates in Isabelle/HOL" (JAR 2019), translated mechanically from `example_
 Powers are written as products: the `smt` tactic currently fails on `x ^ n` over `Real`.
 -/
 
-set_option maxHeartbeats 4000000 in
+
 lemma li_example_1 (x : Real) :
     (¬((x ≥ (-9) ∧
       x < 10 ∧
