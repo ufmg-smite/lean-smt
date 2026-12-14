@@ -41,6 +41,86 @@ def getVariableName (t : cvc5.Term) : Name :=
       t.getSymbol!.toName
   else Name.num `x t.getId!
 
+private def trySubsingletonElim? (e₁ e₂ : Expr) : MetaM (Option Expr) := do
+  let ty ← Meta.inferType e₁
+  let .sort u ← Meta.whnf (← Meta.inferType ty) | return none
+  if u.isZero then return none
+  let some inst ← Meta.synthInstance? (mkApp (mkConst ``Subsingleton [u]) ty) | return none
+  return some (mkApp4 (mkConst ``Subsingleton.elim [u]) ty inst e₁ e₂)
+
+/-- Build a proof of `e₁ = e₂` when `e₁` and `e₂` agree structurally up to
+non-definitionally-equal `Decidable` (or other `Subsingleton`) instances.
+Returns `none` when `e₁` and `e₂` are already definitionally equal. -/
+private partial def mkSubsingletonCongrEq? (e₁ e₂ : Expr) : MetaM (Option Expr) := do
+  let e₁ := e₁.consumeMData.headBeta
+  let e₂ := e₂.consumeMData.headBeta
+  if e₁ == e₂ then
+    return none
+  if ← Meta.withNewMCtxDepth (Meta.isDefEq e₁ e₂) then
+    return none
+  if e₁.isAppOfArity ``ite 5 && e₂.isAppOfArity ``ite 5 then
+    let a₁ := e₁.getAppArgs
+    let a₂ := e₂.getAppArgs
+    if ← Meta.withNewMCtxDepth (Meta.isDefEq a₁[0]! a₂[0]!) then
+      let hc ← mkEqOrRefl a₁[1]! a₂[1]!
+      let hx ← mkEqOrRefl a₁[3]! a₂[3]!
+      let hy ← mkEqOrRefl a₁[4]! a₂[4]!
+      return some (← Meta.mkAppOptM ``ite_congr_eq
+        #[a₁[0]!, a₁[1]!, a₂[1]!, a₁[2]!, a₂[2]!, a₁[3]!, a₂[3]!, a₁[4]!, a₂[4]!, hc, hx, hy])
+  let ty₁ ← Meta.inferType e₁
+  let ty₂ ← Meta.inferType e₂
+  if ← Meta.withNewMCtxDepth (Meta.isDefEq ty₁ ty₂) then
+    if let some prf ← trySubsingletonElim? e₁ e₂ then
+      return some prf
+  match e₁, e₂ with
+  | .app f₁ a₁, .app f₂ a₂ =>
+    let hf ← mkSubsingletonCongrEq? f₁ f₂
+    let ha ← mkSubsingletonCongrEq? a₁ a₂
+    match hf, ha with
+    | none, none => return none
+    | some hf, none => return some (← Meta.mkCongrFun hf a₁)
+    | none, some ha => return some (← Meta.mkCongrArg f₁ ha)
+    | some hf, some ha => return some (← Meta.mkCongr hf ha)
+  | .forallE n d₁ b₁ bi₁, .forallE _ d₂ b₂ _ =>
+    if !b₁.hasLooseBVars && !b₂.hasLooseBVars && (← Meta.isProp d₁) && (← Meta.isProp b₁) then
+      let hd ← mkEqOrRefl d₁ d₂
+      let hb ← mkEqOrRefl b₁ b₂
+      return some (← Meta.mkAppM ``implies_congr #[hd, hb])
+    else if ← Meta.withNewMCtxDepth (Meta.isDefEq d₁ d₂) then
+      Meta.withLocalDecl n bi₁ d₁ fun x => do
+        let b₁' := b₁.instantiate1 x
+        let b₂' := b₂.instantiate1 x
+        if !(← Meta.isProp b₁') then
+          throwError "[quant] cannot reconcile non-Prop forall bodies {b₁'} and {b₂'}"
+        let some hb ← mkSubsingletonCongrEq? b₁' b₂' | return none
+        let hlam ← Meta.mkLambdaFVars #[x] hb
+        return some (← Meta.mkAppM ``forall_congr #[hlam])
+    else
+      throwError "[quant] cannot reconcile binder domains {d₁} and {d₂}"
+  | .lam n d₁ b₁ bi₁, .lam _ d₂ b₂ _ =>
+    if ← Meta.withNewMCtxDepth (Meta.isDefEq d₁ d₂) then
+      Meta.withLocalDecl n bi₁ d₁ fun x => do
+        let some hb ← mkSubsingletonCongrEq? (b₁.instantiate1 x) (b₂.instantiate1 x) | return none
+        let hlam ← Meta.mkLambdaFVars #[x] hb
+        return some (← Meta.mkAppM ``funext #[hlam])
+    else
+      throwError "[quant] cannot reconcile lambda domains {d₁} and {d₂}"
+  | _, _ =>
+    throwError "[quant] cannot reconcile {e₁} and {e₂}"
+where
+  mkEqOrRefl (x₁ x₂ : Expr) : MetaM Expr := do
+    match ← mkSubsingletonCongrEq? x₁ x₂ with
+    | some h => return h
+    | none   => Meta.mkEqRefl x₁
+
+/-- Transport a proof `h` to type `target` if its inferred type differs only in
+non-definitionally-equal `Decidable` (or other `Subsingleton`) instances. -/
+private def coerceProofType (h : Expr) (target : Expr) : MetaM Expr := do
+  let actual ← Meta.inferType h
+  match ← mkSubsingletonCongrEq? actual target with
+  | none    => return h
+  | some eq => Meta.mkEqMP eq h
+
 @[smt_term_reconstruct] def reconstructQuant : TermReconstructor := fun t => do match t.getKind! with
   | .FORALL =>
     let mut xs : Array (Name × (Array Expr → ReconstructM Expr)) := #[]
@@ -98,7 +178,10 @@ def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
     let (u, (α : Q(Sort u))) ← reconstructSortLevelAndSort pf.getResult[0]!.getSort!
     let t  : Q($α) ← reconstructTerm pf.getResult[0]!
     let t' : Q($α) ← reconstructTerm pf.getResult[1]!
-    addThm q($t = $t') q(Eq.refl $t)
+    let h ← match ← mkSubsingletonCongrEq? t t' with
+      | some h => pure h
+      | none   => pure q(Eq.refl $t)
+    addThm q($t = $t') h
   | .EXISTS_ELIM =>
     let mut xs := #[]
     for x in pf.getResult[0]![0]! do
@@ -241,7 +324,9 @@ def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
           let p : Q(Prop) ← reconstructTerm lb[lb.getNumChildren - i - 1]!
           b := q($p ∨ $b)
         Meta.mkLambdaFVars #[x] b
-      addThm (← reconstructTerm pf.getResult) q(@Quant.var_elim_eq_or $α $t $p)
+      let target ← reconstructTerm pf.getResult
+      let h ← coerceProofType q(@Quant.var_elim_eq_or $α $t $p) target
+      addThm target h
     else
       let (u, (α : Q(Sort u))) ← reconstructSortLevelAndSort lb[0]![0]!.getSort!
       let t : Q($α) ← reconstructTerm lb[0]![1]!
@@ -265,7 +350,9 @@ def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
     let mut es := #[]
     for t in pf.getArguments[0]! do
       es := es.push (← reconstructTerm t)
-    addThm (← reconstructTerm pf.getResult) (mkAppN xsF es)
+    let target ← reconstructTerm pf.getResult
+    let h ← coerceProofType (mkAppN xsF es) target
+    addThm target h
   | .ALPHA_EQUIV =>
     let (u, (α : Q(Sort u))) ← reconstructSortLevelAndSort pf.getResult[0]!.getSort!
     let t  : Q($α) ← reconstructTerm pf.getResult[0]!
@@ -344,6 +431,8 @@ where
       let h : Q(¬∀ x, $p x) ← pure h
       return q(@Classical.epsilon_spec_aux' $α $hα $p $h)
     let h : Expr ← es.foldlM f (← reconstructProof pf.getChildren[0]!)
-    addThm (← reconstructTerm pf.getResult) h
+    let target ← reconstructTerm pf.getResult
+    let h ← coerceProofType h target
+    addThm target h
 
 end Smt.Reconstruct.Quant

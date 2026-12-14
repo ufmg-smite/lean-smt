@@ -86,4 +86,10 @@ theorem var_elim_eq_or {t : α} {p : α → Prop} : (∀ x, x ≠ t ∨ p x) = p
     (fun hpx => (hpx t).resolve_left (absurd rfl ·))
     (fun hpt x => (Classical.em (x = t)).elim (Or.inr $ · ▸ hpt) (Or.inl ·))
 
+theorem ite_congr_eq {α : Sort u} {c₁ c₂ : Prop} [h₁ : Decidable c₁] [h₂ : Decidable c₂]
+    {x₁ x₂ y₁ y₂ : α} (hc : c₁ = c₂) (hx : x₁ = x₂) (hy : y₁ = y₂) :
+    @ite α c₁ h₁ x₁ y₁ = @ite α c₂ h₂ x₂ y₂ := by
+  subst hc hx hy
+  cases h₁ <;> cases h₂ <;> first | rfl | contradiction
+
 end Smt.Reconstruct.Quant
