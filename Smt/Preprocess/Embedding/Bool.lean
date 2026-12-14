@@ -38,13 +38,17 @@ theorem Bool.xor_eq_true {x y : Bool} : (x ^^ y : Bool) ↔ (XOr (x : Prop) (y :
 theorem Bool.eq_eq_true {x y : Bool} : (x = y) ↔ ((x : Prop) = (y : Prop)) := by
   simp
 
-@[embedding ↓ low]
+/-- See `boolNeSimproc` for why we don't add this to the simp set directly. -/
 theorem Bool.ne_eq_true {x y : Bool} : (x ≠ y) ↔ ((x : Prop) ≠ (y : Prop)) := by
   simp
 
 attribute [embedding ↓] beq_iff_eq
 attribute [embedding ↓] bne_iff_ne
 attribute [embedding ↓] cond_eq_ite
+
+@[embedding ↓]
+theorem cond_eq_true {c t e : Bool} : (cond c t e = true) ↔ if c = true then (t = true) else (e = true) := by
+  cases c <;> simp
 
 @[embedding ↓]
 theorem ite_eq_true [Decidable c] : (if c then t else e) = true ↔ if c then (t = true) else (e = true) := by
@@ -88,6 +92,23 @@ simproc ↓ [embedding] boolEqSimproc (_ = _) := fun e => do
   let yAsProp ← mkEq y (mkConst ``true)
   let newExpr ← mkEq xAsProp yAsProp
   let iffPrf := mkApp2 (mkConst ``Bool.eq_eq_true) x y
+  let proof ← mkAppM ``propext #[iffPrf]
+  return .continue (some { expr := newExpr, proof? := some proof })
+
+open Lean Meta Simp in
+/-- This is a `simproc` since `Bool.ne_eq_true` matches `¬(x = true)` (as `Ne`
+is reducible) and rewrites it into `(x = true) ≠ (true = true)`, leaving a
+redundant `≠ True`. -/
+simproc ↓ [embedding] boolNeSimproc (_ ≠ _) := fun e => do
+  let_expr Ne α x y := e | return .continue
+  if !(α.isConstOf ``Bool) then return .continue
+  if y.isConstOf ``true then
+    let newExpr := mkNot (← mkEq x (mkConst ``true))
+    return .continue (some { expr := newExpr })
+  let xAsProp ← mkEq x (mkConst ``true)
+  let yAsProp ← mkEq y (mkConst ``true)
+  let newExpr ← mkAppM ``Ne #[xAsProp, yAsProp]
+  let iffPrf := mkApp2 (mkConst ``Bool.ne_eq_true) x y
   let proof ← mkAppM ``propext #[iffPrf]
   return .continue (some { expr := newExpr, proof? := some proof })
 
