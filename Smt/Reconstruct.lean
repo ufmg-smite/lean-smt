@@ -14,14 +14,10 @@ public meta import Qq
 
 public import Smt.Attribute
 public meta import Smt.Attribute
+public import Smt.Reconstruct.Bool.Bridge
+public meta import Smt.Reconstruct.Bool.Bridge
 
 public meta section
-
-open Qq in
-def Lean.Meta.synthDecidableInstance (e : Q(Prop)) : MetaM Expr := do
-  let oh : Option Q(Decidable $e) ← Meta.synthInstance? q(Decidable $e)
-  let h : Q(Decidable $e) := oh.getD q(Classical.propDecidable $e)
-  return h
 
 namespace Smt
 
@@ -57,6 +53,14 @@ namespace Reconstruct
 
 def useNative : ReconstructM Bool :=
   read >>= pure ∘ (·.native)
+
+/-- Whether `e` mentions a noncomputable constant, i.e., whether the kernel may fail to evaluate it.
+The Boolean connectives `!`, `&&`, and `||` are `@[macro_inline]` and thus have no compiled code,
+but the kernel evaluates them. -/
+def usesNoncomputable (e : Expr) : MetaM Bool := do
+  let env ← getEnv
+  return e.getUsedConstants.any fun c =>
+    c != ``Bool.not && c != ``Bool.and && c != ``Bool.or && isNoncomputable env c
 
 private unsafe def getReconstructorsUnsafe (n : Name) (rcons : Type) : MetaM (List (rcons × Name)) := do
   let env ← getEnv
@@ -141,6 +145,11 @@ def reconstructTerms {u} {α : Q(Type $u)} (ts : Array cvc5.Term) : ReconstructM
     return q($a :: $ys)
   ts.foldrM f q([])
 
+/-- The type `⟦t⟧ = true` of proofs of the SMT formula `t`. SMT-LIB's `Bool` sort is reconstructed as
+Lean's `Bool`, so a proof of `t` is a proof that its reconstruction is `true`. -/
+def reconstructProofType (t : cvc5.Term) : ReconstructM Expr := do
+  return mkApp3 (.const ``Eq [1]) (.const ``Bool []) (← reconstructTerm t) (.const ``Bool.true [])
+
 def withNewProofCache (k : ReconstructM α) : ReconstructM α := do
   let proofCache := (← get).proofCache
   modify fun state => { state with proofCache := {} }
@@ -174,6 +183,7 @@ def findAssumWithType? (t : Expr) : ReconstructM (Option Expr) := do
       return some a
   return none
 
+/-- Leave the goal `mv` for the user, abstracted over the assumptions in scope. -/
 def skipStep (mv : MVarId) : ReconstructM Unit := mv.withContext do
   let state ← get
   let t ← Meta.mkForallFVars state.currAssums (← mv.getType)
@@ -221,8 +231,27 @@ where
       if let some e ← r pf then
         return e
     _ ← pf.getChildren.mapM reconstructProof
-    let type ← reconstructTerm pf.getResult
+    let type ← reconstructProofType pf.getResult
     addTrust type pf
+
+/-- The tactic that proves a goal `Bool.eq a b = true` or `decide p = true` by proving `a = b` or
+`p` with `tac`. Steps proven by Lean tactics for propositions use it, e.g., equalities `(= a b)`,
+whose proofs are proofs of `Bool.eq a b = true`, proven by tactics for `a = b`. -/
+def decideTac (tac : MVarId → MetaM Unit) (mv : MVarId) : MetaM Unit := do
+  let t ← mv.getType
+  let some (_, b, _) := t.eq? | throwError "expected a goal `b = true`, got{indentExpr t}"
+  if b.isAppOfArity ``Bool.eq 4 then
+    let α := b.getArg! 0
+    let h ← Meta.mkFreshExprMVar (← Meta.mkEq (b.getArg! 2) (b.getArg! 3))
+    mv.assign (mkApp5 (.const ``Bool.eq.of_eq [← Meta.getLevel α]) α (b.getArg! 1) (b.getArg! 2)
+      (b.getArg! 3) h)
+    tac h.mvarId!
+  else if let some (p, inst) := b.app2? ``Decidable.decide then
+    let h ← Meta.mkFreshExprMVar p
+    mv.assign (mkApp3 (.const ``decide_eq_true []) p inst h)
+    tac h.mvarId!
+  else
+    throwError "expected a goal `Bool.eq a b = true` or `decide p = true`, got{indentExpr t}"
 
 end Reconstruct
 
@@ -231,19 +260,19 @@ def traceReconstructProof (r : Except Exception (List Expr × List Expr × Expr 
   | .ok _ => m!"{checkEmoji}"
   | _     => m!"{bombEmoji}"
 
-open Qq in
+/-- Reconstruct cvc5's proof `pf`, whose root is a `SCOPE` over the definitions of the query whose
+child is a `SCOPE` over its assertions. Returns the reconstructed definitions `ds` and assertions
+`as` (Boolean formulas), the type `p` of the proof, and the proof `h : p`, and the goals of the steps
+that could not be reconstructed. If there are no definitions, then `p` is `(!Bool.andN as) = true`;
+otherwise it is `(Bool.andN ds).imp (!Bool.andN as) = true`. -/
 partial def reconstructProof (pf : cvc5.Proof) (ctx : Reconstruct.Context) :
   MetaM (List Expr × List Expr × Expr × Expr × List MVarId) :=
   withTraceNode `smt.reconstruct.proof traceReconstructProof do
   let (dfns, state) ← (pf.getArguments.toList.mapM Reconstruct.reconstructTerm).run ctx {}
   let (ps, state) ← (pf.getChildren[0]!.getArguments.toList.mapM Reconstruct.reconstructTerm).run ctx state
-  let ((p : Q(Prop)), state) ← (Reconstruct.reconstructTerm (pf.getResult)).run ctx state
+  let (p, state) ← (Reconstruct.reconstructProofType pf.getResult).run ctx state
   let (h, ⟨_, _, _, _, _, mvs⟩) ← (Reconstruct.reconstructProof pf).run ctx state
-  if dfns.isEmpty then
-    let h : Q(True → $p) ← pure h
-    return (dfns, ps, p, q($h trivial), mvs.toList)
-  else
-    return (dfns, ps, p, h, mvs.toList)
+  return (dfns, ps, p, h, mvs.toList)
 
 structure cvc5Model where
   iss : Array (cvc5.Sort × Array cvc5.Term)
@@ -380,25 +409,27 @@ open Qq in
       compiler to the trusted code base. Defaults to `false`.
 
     ### Shape of the reconstructed proof (unsat case)
-    When the call succeeds with `prove := true` and cvc5 returns unsat with a proof, the term in
-    `SolveReconstructResult.unsat`'s `hp` field has Lean type
+    SMT-LIB's `Bool` sort is reconstructed as Lean's `Bool`, and a proof of a formula `φ` is a proof
+    of `⟦φ⟧ = true`. When the call succeeds with `prove := true` and cvc5 returns unsat with a proof,
+    the term in `SolveReconstructResult.unsat`'s `hp` field has Lean type
 
     ```lean4
-    andN ds → ¬ andN as
+    (Bool.andN ds).imp (!Bool.andN as) = true
     ```
 
     where:
-    * `andN : List Prop → Prop` is the n-ary conjunction defined in `Smt.Reconstruct.Prop.Core`.
-      It collapses a list of conjuncts into a right-associated `∧` chain with **no trailing
-      `True`**: `andN [] = True`, `andN [p] = p`, and `andN (p :: q :: ps) = p ∧ andN (q :: ps)`.
+    * `Bool.andN : List Bool → Bool` is the n-ary conjunction defined in
+      `Smt.Reconstruct.Bool.Core`. It collapses a list of conjuncts into a right-associated `&&`
+      chain with **no trailing `true`**: `andN [] = true`, `andN [b] = b`, and
+      `andN (b :: c :: bs) = b && andN (c :: bs)`.
+    * `Bool.imp a b` is the Boolean implication `!a || b`.
     * `ds` is the list of user-supplied definitions from the query, in source order. Each
-      `(define-fun f (x₁ … xₙ) τ b)` contributes the conjunct `f = fun x₁ … xₙ => b`.
+      `(define-fun f (x₁ … xₙ) τ b)` contributes the conjunct `decide (f = fun x₁ … xₙ => b)`.
     * `as` is the list of assertions from the query, in the order they appear (one entry per
       `(assert φ)`).
 
-    Edge cases follow directly from the definition of `andN`: with no definitions the antecedent
-    degenerates to `True → ¬ andN as`; with a single assertion the conclusion is `¬ a₁`; with no
-    assertions at all it is `¬ True`. -/
+    With no definitions, the type is `(!Bool.andN as) = true`; with a single assertion `a₁`, the
+    conclusion is `!a₁`. -/
 def solveAndReconstructProof (query : String)
   (timeout : Option Nat := none) (prove : Bool := true)
   (options : List (String × String) := defaultSolverOptions ++ (if prove then [("produce-proofs", "true")] else []))

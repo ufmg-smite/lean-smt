@@ -7,6 +7,7 @@ Authors: Abdalrhman Mohamed
 
 module
 
+public import Smt.Reconstruct.Bool.Core
 public import Smt.Reconstruct.Prop.Core
 
 /-!
@@ -30,10 +31,10 @@ SMT-LIB operators are represented as follows (matching `Smt/Translate/BitVec.lea
 | `bvudiv`, `bvurem`            | `x.smtUDiv y`, `x % y`                 |
 | `bvsdiv`, `bvsrem`, `bvsmod`  | `x.smtSDiv y`, `x.srem y`, `x.smod y`  |
 | `bvshl`, `bvlshr`, `bvashr`   | `x <<< y`, `x >>> y`, `x.sshiftRight' y` |
-| `bvult`, `bvule`              | `x < y`, `x ≤ y`                       |
-| `bvugt`, `bvuge`              | `x > y`, `x ≥ y`                       |
-| `bvslt`, `bvsle`              | `x.slt y = true`, `x.sle y = true`     |
-| `bvsgt`, `bvsge`              | `y.slt x = true`, `y.sle x = true`     |
+| `bvult`, `bvule`              | `x.ult y`, `x.ule y`                   |
+| `bvugt`, `bvuge`              | `x.ugt y`, `x.uge y`                   |
+| `bvslt`, `bvsle`              | `x.slt y`, `x.sle y`                   |
+| `bvsgt`, `bvsge`              | `x.sgt y`, `x.sge y`                   |
 | `bvuaddo`, `bvsaddo`          | `x.uaddOverflow y = true`, ...         |
 | `bvnand`, `bvcomp`, ...       | `x.smtNand y`, `x.smtComp y`, ...      |
 | `int.pow2`, `int.log2`        | `2 ^ n`, `n.log2`                      |
@@ -69,6 +70,20 @@ def smtRedand (x : BitVec w) : BitVec 1 := if x = allOnes w then 1#1 else 0#1
 
 /-- cvc5's `bvite`: if-then-else with a bit-vector condition of width one. -/
 def smtIte (c : BitVec 1) (x y : BitVec w) : BitVec w := if c = 1#1 then x else y
+
+/-- SMT-LIB `bvugt`. -/
+def ugt (x y : BitVec w) : Bool := y.ult x
+
+/-- SMT-LIB `bvuge`. -/
+def uge (x y : BitVec w) : Bool := y.ule x
+
+/-- SMT-LIB `bvsgt`. -/
+def sgt (x y : BitVec w) : Bool := y.slt x
+
+/-- SMT-LIB `bvsge`. -/
+def sge (x y : BitVec w) : Bool := y.sle x
+
+theorem ugt_iff_gt {x y : BitVec w} : x.ugt y ↔ x > y := ult_iff_lt
 
 /-! ### n-ary operators -/
 
@@ -184,7 +199,7 @@ theorem extractLsb_eq_cast_iff {x : BitVec w} {y : BitVec 1} {h : 1 = n - n + 1}
     simpa using hb
 
 theorem extractLsb_eq_one_iff {x : BitVec w} {h : 1 = n - n + 1} :
-    x.extractLsb n n = (1#1).cast h ↔ x.getLsbD n = true := by
+    x.extractLsb n n = (1#1).cast h ↔ x.getLsbD n := by
   rw [extractLsb_eq_cast_iff, getLsbD_one]; rfl
 
 theorem extractLsb_eq_zero_iff {x : BitVec w} {h : 1 = n - n + 1} :
@@ -196,7 +211,7 @@ theorem extractLsb_msb_eq_cast_iff {x : BitVec w} {y : BitVec 1} (hn : n = w - 1
   rw [extractLsb_eq_cast_iff, msb_eq_getLsbD_last, hn]
 
 theorem extractLsb_msb_eq_one_iff {x : BitVec w} (hn : n = w - 1) {h : 1 = n - n + 1} :
-    x.extractLsb n n = (1#1).cast h ↔ x.msb = true := by
+    x.extractLsb n n = (1#1).cast h ↔ x.msb := by
   rw [extractLsb_eq_one_iff, msb_eq_getLsbD_last, hn]
 
 theorem extractLsb_msb_eq_zero_iff {x : BitVec w} (hn : n = w - 1) {h : 1 = n - n + 1} :

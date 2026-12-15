@@ -12,4 +12,7 @@ public meta import Lean.Meta.Tactic.Simp.RegisterCommand
 
 public meta section
 
+/-- Theorems that embed types that SMT-LIB lacks (e.g., `Nat`, `Rat`, and `Prop`) into ones it has
+(e.g., `Int`, `Real`, and `Bool`), and turn hypotheses into Boolean formulas by pushing `decide p`
+into the propositions `p` (see `Smt.Preprocess.Embedding.Prop`). -/
 register_simp_attr embedding

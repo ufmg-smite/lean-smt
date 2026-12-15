@@ -1,9 +1,3 @@
-Test/Int/linarith.lean:39:5: warning: Variable name `h₁` is not explicitly referenced.
-
-Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
-  [apply] _h₁
-
-Note: This linter can be disabled with `set_option linter.unusedVariables false`
 Test/Int/linarith.lean:46:9: warning: Variable name `e` is not explicitly referenced.
 
 Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
