@@ -54,25 +54,28 @@ theorem eq_conflict {t : Int} {c : Rat} (hcc : (↑c.floor = c) = False) : (t = 
         · exact Rat.cast_le2 htcf
       simp_all [Rat.lt_irrefl]
 
-set_option warn.sorry false in
+/-- If `c : Rat` is not an integer (`(↑c.floor = c) = False`) and `cc = Int.addN [c.floor, 1]`,
+then an integer `t` satisfies `(t : Rat) ≥ c` if and only if `t ≥ cc`. -/
 theorem geq_tighten {t : Int} {c : Rat} {cc : Int} (hc : (↑c.floor = c) = False) (hcc : cc = Int.addN [c.floor, 1]) : (t ≥ c) = (t ≥ cc) := by
-  have Int.floor_lt {z : Int} {a : Rat} : a.floor < z ↔ a < ↑z := sorry
-  simp only [hcc, Int.addN, ge_iff_le, eq_iff_iff, Rat.le_iff_eq_or_lt, ← Int.floor_lt]
-  have h : ↑t ≠ c := by simpa [Eq.symm] using eq_conflict hc
-  apply Iff.intro <;> intro hct
-  · have h := hct.resolve_right h.symm
-    omega
-  · omega
+  simp only [hcc, Int.addN, ge_iff_le, eq_iff_iff, Rat.le_iff_eq_or_lt, ← Rat.floor_lt_iff]
+  have hne : ↑t ≠ c := (eq_conflict hc).mp
+  exact ⟨fun hct => Int.add_one_le_of_lt (hct.resolve_right hne.symm),
+    fun hct => Or.inl (Int.lt_of_add_one_le hct)⟩
 
 -- Absolute value comparisons
 
-set_option warn.sorry false in
+/-- Two rationals `x` and `y` have equal absolute values if and only if `x = y` or `x = -y`. -/
 theorem abs_eq : (x.abs = y.abs) = (x = y ∨ x = -y) := by
-  cases hx : decide (x < 0) <;> cases hy : decide (y < 0) <;> simp_all [Rat.abs] <;> sorry
+  apply propext
+  rw [Smt.Reconstruct.Rat.abs_eq (Rat.abs_nonneg y)]
+  cases Rat.le_total (a := 0) (b := y) with
+  | inl hy => rw [Rat.abs_of_nonneg hy]
+  | inr hy => rw [Rat.abs_of_nonpos hy, Rat.neg_neg, Or.comm]
 
-set_option warn.sorry false in
+/-- Case-splitting characterization of `x.abs > y.abs` over the signs of `x` and `y`. -/
 theorem abs_gt : (x.abs > y.abs) = ite (x ≥ 0) (ite (y ≥ 0) (x > y) (x > -y)) (ite (y ≥ 0) (-x > y) (-x > -y)) := by
-  simp only [Rat.abs, gt_iff_lt, ge_iff_le, eq_iff_iff] <;> split <;> split <;> sorry
+  simp only [Rat.abs, ge_iff_le]
+  split <;> split <;> simp only []
 
 -- ITE lifting
 
