@@ -9,7 +9,5 @@ module
 
 public import Smt.Preprocess.Normalize.Prop
 public meta import Smt.Preprocess.Normalize.Prop
-public import Smt.Reconstruct.Prop
-public meta import Smt.Reconstruct.Prop
 public import Smt.Translate.Prop
 public meta import Smt.Translate.Prop

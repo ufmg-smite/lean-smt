@@ -16,8 +16,10 @@ public import Smt.Dsl.Sexp
 public meta import Smt.Dsl.Sexp
 public import Smt.Reconstruct
 public meta import Smt.Reconstruct
-public import Smt.Reconstruct.Prop.Lemmas
-public meta import Smt.Reconstruct.Prop.Lemmas
+public import Smt.Reconstruct.Bool.Lemmas
+public meta import Smt.Reconstruct.Bool.Lemmas
+public import Smt.Reconstruct.Util
+public meta import Smt.Reconstruct.Util
 public import Smt.Translate.Query
 public meta import Smt.Translate.Query
 public import Smt.Preprocess
@@ -51,7 +53,8 @@ structure Config where
       step performs unconditional rewrites to ensure that the goal is in a standard form suitable
       for SMT solving. -/
   normalize : Bool := true
-  /-- Whether to embed subtypes (e.g., `Nat`, `Bool`, `Rat`) into types understood by the SMT solver. -/
+  /-- Whether to embed subtypes (e.g., `Nat`, `Prop`, `Rat`) into types understood by the SMT
+      solver. Proof reconstruction requires the embedding of `Prop` into `Bool`. -/
   embeddings : Bool := true
   /-- Whether to trust the result of the SMT solver. Closes the current goal with a `sorry` if the
       SMT solver returns `unsat`. **Warning**: use with caution, as this may lead to unsoundness.
@@ -94,6 +97,7 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
   -- 2. Preprocess the hints and goal.
   let steps := if cfg.mono then #[Preprocess.mono] else #[Preprocess.pushHintsToCtx] ++
               (if cfg.intros then #[Preprocess.intros] else #[]) ++ #[Preprocess.negateGoal]
+  let steps := #[Preprocess.clearUnusedHyps] ++ steps
   let steps := if cfg.normalize then steps.push Preprocess.normalize else steps
   let steps := if cfg.embeddings then steps.push Preprocess.embedding else steps
   let ⟨map, hs₁, mv₁⟩ ← Preprocess.applySteps mv₀ hs steps
@@ -125,7 +129,7 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
   | .ok (.unsat pf uc) =>
     -- 5.c Reconstruct unsat core proofs.
     let ctx := { userNames := fvNames₂, native := cfg.native }
-    let (uc, _) ← (uc.mapM Reconstruct.reconstructTerm).run ctx {}
+    let (uc, _) ← (uc.mapM Reconstruct.reconstructProofType).run ctx {}
     trace[smt] "unsat core: {uc}"
     let ts₁ ← hs₁.mapM Meta.inferType
     let uc ← uc.filterMapM fun p => ts₁.findIdxM? (Meta.isDefEq p)
@@ -141,8 +145,17 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
     let (_, ps, p, hp, mvs) ← reconstructProof pf ctx
     let mv₂ ← mv₁.assert (← mkFreshId) p hp
     let ⟨_, mv₃⟩ ← mv₂.intro1
-    let gs ← mv₃.apply (← Meta.mkAppOptM ``Prop.implies_false_of_not_and #[listExpr ps q(Prop)])
-    mv₃.withContext (gs.forM (·.assumption))
+    -- `hp : (!Bool.andN ps) = true` refutes the hypotheses `pᵢ = true` of the goal.
+    let gs ← mv₃.apply (← Meta.mkAppOptM ``Reconstruct.Bool.implies_false_of_not_and #[listExpr ps q(Bool)])
+    -- Close each goal with the hypothesis of the same type. `assumption` alone could pick another
+    -- hypothesis, since closed Boolean formulas are definitionally equal if they evaluate to the
+    -- same value.
+    mv₃.withContext do
+      for g in gs do
+        if let some h ← findHyp? (← instantiateMVars (← g.getType)) then
+          g.assign h
+        else
+          g.assumption
     mv.assign (.mvar mv₀)
     return .unsat mvs uc
   | .ok (.sat model) =>
@@ -159,9 +172,14 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
     let state := { sortCache := Std.HashMap.insertMany ∅ (uss.zip cs') }
     let (ufs, vs) := model.ifs.unzip
     let (ufs', state) ← (ufs.mapM Reconstruct.reconstructTerm).run ctx state
-    let ufs' := ufs'.map fun uf => (map[uf]?.getD #[uf])[0]?.getD uf
     let (vs', _) ← (vs.mapM Reconstruct.reconstructTerm).run ctx state
-    return .sat (.some (uss'.zip cs' ++ ufs'.zip vs'))
+    let ufvs := (ufs'.zip vs').map fun (uf, v) => ((map[uf]?.getD #[uf])[0]?.getD uf, v)
+    return .sat (.some (uss'.zip cs' ++ ufvs))
+where
+  /-- A hypothesis of type `t`. -/
+  findHyp? (t : Expr) : MetaM (Option Expr) := do
+    return (← getLCtx).findDecl? fun d =>
+      if !d.isImplementationDetail && d.type == t then some d.toExpr else none
 
 namespace Tactic
 

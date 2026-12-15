@@ -4,3 +4,15 @@ query:
 (set-logic ALL)
 (assert (not (str.< "a" "b")))
 (check-sat)
+goal: "b" > "a"
+
+query:
+(set-logic ALL)
+(assert (not (str.< "a" "b")))
+(check-sat)
+goal: "a" ≤ "b"
+
+query:
+(set-logic ALL)
+(assert (not (str.<= "a" "b")))
+(check-sat)
