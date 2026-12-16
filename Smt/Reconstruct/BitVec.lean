@@ -185,14 +185,19 @@ open Lean Qq
     let x : Q(BitVec $w) ← reconstructTerm t[0]!
     return q((«$x».toNat : Int))
   | .BITVECTOR_FROM_BOOLS =>
-    let w : Nat := t.getNumChildren
-    let bs : Q(BitVec 0) := q(.nil)
-    let f (bs : Expr) (i : Nat) : ReconstructM Expr := do
-      let b : Q(Bool) ← reconstructTerm t[i]!
-      let bs : Q(BitVec $i) := bs
-      return q(@BitVec.cons $i $b $bs)
-    let bs : Q(BitVec $w) ← (List.range w).foldlM f bs
-    return q($bs)
+    -- `toBitVec ⟨⟨[x₀, …, xₙ₋₁]⟩, rfl⟩` for the bits `x₀, …, xₙ₋₁` from the least significant one,
+    -- where the kernel checks `[x₀, …, xₙ₋₁].length = n` by evaluation. The proofs of bit-blasting
+    -- steps compare such vectors as lists (see `Smt.Reconstruct.BitVec.Bitblast`).
+    let n := t.getNumChildren
+    let mut bs : Expr := mkApp (.const ``List.nil [0]) (.const ``Bool [])
+    for i in [0:n] do
+      let b : Expr ← reconstructTerm t[n - 1 - i]!
+      bs := mkApp3 (.const ``List.cons [0]) (.const ``Bool []) b bs
+    let n : Expr := toExpr n
+    let xs := mkApp4 (.const ``Vector.mk [0]) (.const ``Bool []) n
+      (mkApp2 (.const ``Array.mk [0]) (.const ``Bool []) bs)
+      (mkApp2 (.const ``Eq.refl [1]) (.const ``Nat []) n)
+    return mkApp2 (.const ``Bitblast.toBitVec []) n xs
   | .BITVECTOR_BIT =>
     let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
     let x : Q(BitVec $w) ← reconstructTerm t[0]!
@@ -1173,51 +1178,189 @@ def rewriteTheorem? (rule : cvc5.ProofRewriteRule) (args : Array cvc5.Term) :
 
 /-! ### Bit-blasting
 
-cvc5 bit-blasts a bit-vector of width `n > 0` into the bit-vector `cons xₙ₋₁ (… (cons x₀ nil))` of
-its bits, where each bit `xᵢ` is a Boolean formula (see `Smt.Reconstruct.BitVec.Bitblast`). -/
+cvc5 bit-blasts a bit-vector of width `n > 0` into the bit-vector `(bbT x₀ … xₙ₋₁)` of its bits,
+where each bit `xᵢ` is a Boolean formula, which is reconstructed as `toBitVec ⟨⟨[x₀, …, xₙ₋₁]⟩, rfl⟩`.
+A step `(= t t')` bit-blasts a term `t` whose arguments are bit-blasted. Its proof is an instance of
+the theorem for the operator of `t`, applied to the vectors of the bits of the arguments, and the
+kernel checks by unfolding the circuit that it proves the step (see
+`Smt.Reconstruct.BitVec.Bitblast`). -/
 
-/-- The width `n`, the most significant bit `a`, and the other bits `xs` of the bit-blasted
-bit-vector `cons a xs : BitVec (n + 1)`. -/
-def getCons! (x : Expr) : MetaM (Expr × Expr × Expr) := do
-  let some (n, a, xs) := x.app3? ``BitVec.cons
-    | throwError "expected a bit-blasted bit-vector, got{indentExpr x}"
-  return (n, a, xs)
+/-- The vector `xs : Vector Bool n` of the bits of the bit-blasted bit-vector `t = (bbT x₀ … xₙ₋₁)`,
+which is reconstructed as `toBitVec xs`. -/
+def reconstructBits (t : cvc5.Term) : ReconstructM Expr := do
+  unless t.getKind! == .BITVECTOR_FROM_BOOLS do
+    throwError "expected a bit-blasted bit-vector, got {t}"
+  return (← reconstructTerm t).appArg!
 
-/-- A proof of `Bool.eq (decide (x = y)) (decide (x₀ = y₀) && (… && decide (xₙ₋₁ = yₙ₋₁)))` for the
-bit-blasted bit-vectors `x` and `y`. -/
-partial def decideEqBits (x y : Expr) : MetaM Expr := do
-  let (n, a, xs) ← getCons! x
-  let (_, b, ys) ← getCons! y
-  let a : Q(Bool) ← pure a
-  let b : Q(Bool) ← pure b
-  -- `Bool.eq (decide (x = y)) (decide (xs = ys) && decide (a = b))`
-  let h := mkApp5 (.const ``BitVec.decide_eq_cons_cons []) n a b xs ys
-  go xs ys q($a =ᵇ $b) h
-where
-  /-- Given a proof `h` of `Bool.eq (decide (x = y)) (decide (xs = ys) && acc)`, prove the goal. -/
-  go (xs ys : Expr) (acc : Q(Bool)) (h : Expr) : MetaM Expr := do
-    if xs.isConstOf ``BitVec.nil then
-      -- `Bool.eq (decide (nil = nil) && acc) acc`
-      return ← Meta.mkAppM ``Bool.eq.trans #[h, q(BitVec.decide_eq_nil_nil_and $acc)]
-    let (n, a, xs') ← getCons! xs
-    let (_, b, ys') ← getCons! ys
-    let a : Q(Bool) ← pure a
-    let b : Q(Bool) ← pure b
-    -- `Bool.eq (decide (xs = ys) && acc) (decide (xs' = ys') && (decide (a = b) && acc))`
-    let h' := mkAppN (.const ``BitVec.decide_eq_cons_cons_and []) #[n, a, b, acc, xs', ys']
-    go xs' ys' q(($a =ᵇ $b) && $acc) (← Meta.mkAppM ``Bool.eq.trans #[h, h'])
+/-- Add the step `(= t t')` with the proof `h : t = t'`. The type of `h` may differ from `t = t'` by
+unfolding definitions, which the kernel checks. -/
+def addBitblastThm (pf : cvc5.Proof) (h : Expr) : ReconstructM Expr := do
+  let type ← reconstructProofType pf.getResult
+  let some (_, b, _) := type.eq? | throwError "expected a formula `b = true`, got{indentExpr type}"
+  let .app (.app (.app (.app (.const ``Bool.eq us) α) inst) l) r := b
+    | throwError "expected an equality, got{indentExpr b}"
+  addThm type (mkApp5 (.const ``Bool.eq.of_eq us) α inst l r h)
 
-/-- Prove the equation `e` by rewriting with the theorems `thms`, unfolding the definitions `defs`,
-and simplifying with the simprocs `procs`, and then by `rfl`. -/
-def proveBySimp (e : Expr) (thms defs procs : List Name) : MetaM Expr := do
-  let simpTheorems ← defs.foldrM (fun n a => a.addDeclToUnfold n) {}
-  let simpTheorems ← thms.foldrM (fun n a => a.addConst n) simpTheorems
-  let simpProcs ← procs.foldrM (fun n a => a.add n false) {}
-  let ctx ← Meta.Simp.mkContext {} #[simpTheorems]
-  let h ← Meta.mkFreshExprMVar e
-  if let (some mv, _) ← Meta.simpTarget h.mvarId! ctx simpProcs then
-    mv.refl
-  instantiateMVars h
+/-- A proof of `(⟦x₁⟧ ∘ ⟦x₂⟧) ∘ … = toBitVec (f (f xs₁ xs₂) …)` for the bit-blasted bit-vectors
+`ts = #[⟦x₁⟧, ⟦x₂⟧, …]` of width `w`, a left-associated operator `∘ = op` with circuit `f`, and its
+theorem `thm : x = toBitVec xs → ∀ ys, x ∘ toBitVec ys = toBitVec (f xs ys)`. -/
+def foldBits (w : Nat) (op f thm : Expr) (ts : Array cvc5.Term) : ReconstructM Expr := do
+  let xs₁ ← reconstructBits ts[0]!
+  let mut x := mkApp2 (.const ``Bitblast.toBitVec []) (toExpr w) xs₁
+  let mut xs := xs₁
+  let mut h := mkApp2 (.const ``rfl [1]) (mkApp (.const ``BitVec []) (toExpr w)) x
+  for t in ts[1:] do
+    let ys ← reconstructBits t
+    h := mkApp4 thm x xs h ys
+    x := mkApp2 op x (mkApp2 (.const ``Bitblast.toBitVec []) (toExpr w) ys)
+    xs := mkApp2 f xs ys
+  return h
+
+/-- The next step `x ++ toBitVec ys = toBitVec (append xs ys)` of bit-blasting a `concat`, from the
+proof `h : x = toBitVec xs` of the previous one. -/
+def appendBits {n m : Q(Nat)} (x : Q(BitVec $n)) (xs : Q(Vector Bool $n))
+    (h : Q($x = Bitblast.toBitVec $xs)) (ys : Q(Vector Bool $m)) :
+    Q(BitVec ($n + $m)) × Q(Vector Bool ($n + $m)) × Expr :=
+  (q($x ++ Bitblast.toBitVec $ys), q(Bitblast.append $xs $ys), q(Bitblast.append_eq $h $ys))
+
+/-- The recursion depth of cvc5's division circuit for the dividend `t = (bbT x₀ … xₙ₋₁)`: cvc5
+stops when the remaining bits of the dividend are all `false`. -/
+def divDepth (t : cvc5.Term) : Nat := Id.run do
+  let mut d := 0
+  for i in [0:t.getNumChildren] do
+    unless t[i]!.getKind! == .CONST_BOOLEAN && !t[i]!.getBooleanValue! do
+      d := i + 1
+  return d
+
+def reconstructBitblastStep (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
+  -- The conclusion is `(= t t')`, where `t'` bit-blasts `t` given its bit-blasted arguments.
+  let t := pf.getResult[0]!
+  match t.getKind! with
+  | .CONST_BITVECTOR =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let v : Nat := (t.getBitVectorValue! 10).toNat!
+    addBitblastThm pf q(Bitblast.ofNat_eq $w $v)
+  | .EQUAL =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.beq_eq $xs $ys)
+  | .BITVECTOR_ULT =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.ult_eq $xs $ys)
+  | .BITVECTOR_SLT =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.slt_eq $xs $ys)
+  | .BITVECTOR_NOT =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    addBitblastThm pf q(Bitblast.not_eq $xs)
+  | .BITVECTOR_CONCAT =>
+    -- `(⟦x₁⟧ ++ ⟦x₂⟧) ++ … = toBitVec (append (append xs₁ xs₂) …)`
+    let w₁ : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let xs₁ : Q(Vector Bool $w₁) ← reconstructBits t[0]!
+    let mut n : Expr := toExpr w₁
+    let mut x : Expr := q(Bitblast.toBitVec $xs₁)
+    let mut xs : Expr := xs₁
+    let mut h : Expr := q(@rfl (BitVec $w₁) (Bitblast.toBitVec $xs₁))
+    for i in [1:t.getNumChildren] do
+      let m : Nat := t[i]!.getSort!.getBitVectorSize!.toNat
+      let ys ← reconstructBits t[i]!
+      (x, xs, h) := appendBits (n := n) (m := toExpr m) x xs h ys
+      n := mkNatAdd n (toExpr m)
+    addBitblastThm pf h
+  | .BITVECTOR_AND =>
+    let w : Nat ← pure t.getSort!.getBitVectorSize!.toNat
+    addBitblastThm pf (← foldBits w q(@HAnd.hAnd (BitVec $w) (BitVec $w) (BitVec $w) _)
+      q(@Bitblast.and $w) q(@Bitblast.and_eq $w) t.getChildren)
+  | .BITVECTOR_OR =>
+    let w : Nat ← pure t.getSort!.getBitVectorSize!.toNat
+    addBitblastThm pf (← foldBits w q(@HOr.hOr (BitVec $w) (BitVec $w) (BitVec $w) _)
+      q(@Bitblast.or $w) q(@Bitblast.or_eq $w) t.getChildren)
+  | .BITVECTOR_XOR =>
+    let w : Nat ← pure t.getSort!.getBitVectorSize!.toNat
+    addBitblastThm pf (← foldBits w q(@HXor.hXor (BitVec $w) (BitVec $w) (BitVec $w) _)
+      q(@Bitblast.xor $w) q(@Bitblast.xor_eq $w) t.getChildren)
+  | .BITVECTOR_COMP =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.smtComp_eq $xs $ys)
+  | .BITVECTOR_MULT =>
+    let w : Nat ← pure t.getSort!.getBitVectorSize!.toNat
+    addBitblastThm pf (← foldBits w q(@HMul.hMul (BitVec $w) (BitVec $w) (BitVec $w) _)
+      q(@Bitblast.mul $w) q(@Bitblast.mul_eq $w) t.getChildren)
+  | .BITVECTOR_ADD =>
+    let w : Nat ← pure t.getSort!.getBitVectorSize!.toNat
+    addBitblastThm pf (← foldBits w q(@HAdd.hAdd (BitVec $w) (BitVec $w) (BitVec $w) _)
+      q(@Bitblast.add $w) q(@Bitblast.add_eq $w) t.getChildren)
+  | .BITVECTOR_NEG =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    addBitblastThm pf q(Bitblast.neg_eq $xs)
+  | .BITVECTOR_UDIV =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    let d : Nat := divDepth t[0]!
+    -- The kernel checks `highFalse d xs.toList = true` by evaluation.
+    let refl : Expr := q(Eq.refl true)
+    let h : Q(Bitblast.highFalse $d (Vector.toList $xs) = true) := refl
+    addBitblastThm pf q(Bitblast.smtUDiv_eq $d $xs $ys $h)
+  | .BITVECTOR_UREM =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    let d : Nat := divDepth t[0]!
+    let refl : Expr := q(Eq.refl true)
+    let h : Q(Bitblast.highFalse $d (Vector.toList $xs) = true) := refl
+    addBitblastThm pf q(Bitblast.umod_eq $d $xs $ys $h)
+  | .BITVECTOR_SHL =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.shiftLeft_eq $xs $ys)
+  | .BITVECTOR_LSHR =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.ushiftRight_eq $xs $ys)
+  | .BITVECTOR_ASHR =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[1]!
+    addBitblastThm pf q(Bitblast.sshiftRight'_eq $xs $ys)
+  | .BITVECTOR_ITE =>
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let c : Q(Bool) ← reconstructTerm t[0]![0]!
+    let xs : Q(Vector Bool $w) ← reconstructBits t[1]!
+    let ys : Q(Vector Bool $w) ← reconstructBits t[2]!
+    addBitblastThm pf q(Bitblast.smtIte_eq $c $xs $ys)
+  | .BITVECTOR_EXTRACT =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let i : Nat := t.getOp![0]!.getIntegerValue!.toNat
+    let j : Nat := t.getOp![1]!.getIntegerValue!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    addBitblastThm pf q(Bitblast.extractLsb_eq $i $j $xs)
+  | .BITVECTOR_SIGN_EXTEND =>
+    let w : Nat := t[0]!.getSort!.getBitVectorSize!.toNat
+    let n : Nat := t.getOp![0]!.getIntegerValue!.toNat
+    let xs : Q(Vector Bool $w) ← reconstructBits t[0]!
+    addBitblastThm pf q(Bitblast.signExtend_eq $n $xs)
+  | _ =>
+    -- A variable or another term `x` that is not a bit-vector operation, which cvc5 bit-blasts
+    -- into `(bbT (@bit 0 x) … (@bit (n - 1) x))`.
+    let t' := pf.getResult[1]!
+    unless t.getSort!.isBitVector && t'.getKind! == .BITVECTOR_FROM_BOOLS &&
+        t'.getChildren.all (fun b => b.getKind! == .BITVECTOR_BIT && b[0]! == t) do
+      return none
+    let w : Nat := t.getSort!.getBitVectorSize!.toNat
+    let x : Q(BitVec $w) ← reconstructTerm t
+    addBitblastThm pf q(Bitblast.eq_ofBitVec $x)
 
 def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
   let some h ← rewriteTheorem? pf.getRewriteRule! pf.getArguments | return none
@@ -1227,41 +1370,7 @@ def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
 
 @[smt_proof_reconstruct] def reconstructBitVecProof : ProofReconstructor := fun pf => do match pf.getRule with
   | .DSL_REWRITE => reconstructRewrite pf
-  | .BV_BITBLAST_STEP =>
-    -- The conclusion is `(= t t')`, where `t'` bit-blasts `t` given its bit-blasted arguments.
-    let t := pf.getArguments[0]![0]!
-    match t.getKind! with
-    | .CONST_BITVECTOR =>
-      let α ← reconstructSort t.getSort!
-      let t ← reconstructTerm pf.getResult[0]!
-      addThm (← reconstructProofType pf.getResult)
-        (mkApp3 (.const ``Bool.eq.refl [1]) α (← Bool.decEqInst α) t)
-    | .CONSTANT =>
-      let w : Nat := t.getSort!.getBitVectorSize!.toNat
-      let x : Q(BitVec $w) ← reconstructTerm pf.getResult[0]!
-      let x' : Q(BitVec $w) ← reconstructTerm pf.getResult[1]!
-      let h ← proveBySimp q(«$x».bb = $x') []
-        [``BitVec.bb, ``BitVec.iunfoldr, ``Fin.hIterate, ``Fin.hIterateFrom]
-        [``Nat.reduceAdd, ``Nat.reduceLT, ``reduceDIte]
-      let h : Q(«$x».bb = $x') ← pure h
-      addThm (← reconstructProofType pf.getResult) q(BitVec.eq_of_bb_eq $h)
-    | .EQUAL =>
-      -- `(= (= x y) (and (= x₀ y₀) … (= xₙ₋₁ yₙ₋₁)))`
-      let x ← reconstructTerm pf.getResult[0]![0]!
-      let y ← reconstructTerm pf.getResult[0]![1]!
-      addThm (← reconstructProofType pf.getResult) (← decideEqBits x y)
-    | .BITVECTOR_ADD =>
-      if pf.getResult[0]!.getNumChildren != 2 then return none
-      let w : Nat ← pure t[0]!.getSort!.getBitVectorSize!.toNat
-      let x : Q(BitVec $w) ← reconstructTerm pf.getResult[0]![0]!
-      let y : Q(BitVec $w) ← reconstructTerm pf.getResult[0]![1]!
-      let z : Q(BitVec $w) ← reconstructTerm pf.getResult[1]!
-      let h ← proveBySimp q((BitVec.adc' $x $y false).snd = $z) [``BitVec.getLsbD_cons, ``Nat.succ.injEq]
-        [``BitVec.adc', ``BitVec.adcb', ``BitVec.iunfoldr, ``Fin.hIterate, ``Fin.hIterateFrom]
-        [``Nat.reduceAdd, ``Nat.reduceLT, ``reduceDIte, ``reduceIte]
-      let h : Q((BitVec.adc' $x $y false).snd = $z) ← pure h
-      addThm (← reconstructProofType pf.getResult) q(BitVec.add_eq_of_adc'_eq $h)
-    | _ => return none
+  | .BV_BITBLAST_STEP => reconstructBitblastStep pf
   | _ => return none
 
 end Smt.Reconstruct.BitVec

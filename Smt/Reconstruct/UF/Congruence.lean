@@ -66,14 +66,23 @@ def smtCongrUF (l : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
     f₂ := .app f₂ a₂
   return h
 
-/-- Congruence of `op (… (op x₁ x₂) …) xₙ` for the left-associative operator `op`, where the `xᵢ`
-are the first components of the triples `hs` (see `smtCongrUF`). -/
-def smtCongrLeftAssocOp (op : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+/-- Congruence of the application `l = opₙ₋₁ (… (op₁ x₁ x₂) …) xₙ` of left-associative operators,
+where the `xᵢ` are the first components of the triples `hs` (see `smtCongrUF`). The operators
+`opᵢ` are read off `l`, as they may differ: the instances of `HAppend.hAppend` that concatenate
+bit-vectors depend on their widths. -/
+def smtCongrLeftAssocOp (l : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+  let mut ops := #[]
+  let mut e := l
+  for _ in [1:hs.size] do
+    let .app (.app op e') _ := e
+      | throwError "[smt_congr]: expected an application of a binary operator, got{indentExpr e}"
+    ops := ops.push op
+    e := e'
   let (x₁, y₁, h₁) := hs[0]!
   let mut x := x₁
   let mut y := y₁
   let mut h := h₁
-  for (x₂, y₂, h₂) in hs[1:] do
+  for (op, x₂, y₂, h₂) in ops.reverse.zip (hs.extract 1) do
     h ← mkBoolEqCongr (.app op x) (.app op y) x₂ y₂ (← mkBoolEqCongrArg op x y h) h₂
     x := mkApp2 op x x₂
     y := mkApp2 op y y₂
@@ -106,14 +115,15 @@ def smtCongr (l r : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
       #[α, ← Bool.decEqInst α, a, b, ← Bool.decEqInst pType, p.appFn!, q.appFn!, hp, hq,
         ← smtCongrUF p.appFn! hs.pop, h]
   else if isLeftAssocOp l.getAppFn.constName && hs.size > 2 then
-    smtCongrLeftAssocOp l.appFn!.appFn! hs
+    smtCongrLeftAssocOp l hs
   else if isRightAssocOp l.getAppFn.constName && hs.size > 2 then
     smtCongrRightAssocOp l.appFn!.appFn! hs
   else
     smtCongrUF l hs
 where
   isLeftAssocOp (n : Name) : Bool :=
-    n == ``HAdd.hAdd || n == ``HSub.hSub || n == ``HMul.hMul || n == ``HDiv.hDiv || n == ``HMod.hMod
+    n == ``HAdd.hAdd || n == ``HSub.hSub || n == ``HMul.hMul || n == ``HDiv.hDiv || n == ``HMod.hMod ||
+    n == ``HAnd.hAnd || n == ``HOr.hOr || n == ``HXor.hXor || n == ``HAppend.hAppend
   isRightAssocOp (n : Name) : Bool :=
     n == ``and || n == ``or || n == ``xor || n == ``Bool.imp
 
@@ -148,6 +158,16 @@ example (a b c d : Int) : a =ᵇ b → c =ᵇ d → (a + c) =ᵇ (b + d) := by
 
 example (a b c d e f : Int) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
     (a + c + e) =ᵇ (b + d + f) := by
+  intros h₁ h₂ h₃
+  smtCongr [h₁, h₂, h₃]
+
+example (a b c d e f : BitVec 8) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a &&& c &&& e) =ᵇ (b &&& d &&& f) := by
+  intros h₁ h₂ h₃
+  smtCongr [h₁, h₂, h₃]
+
+example (a b : BitVec 2) (c d : BitVec 3) (e f : BitVec 4) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a ++ c ++ e) =ᵇ (b ++ d ++ f) := by
   intros h₁ h₂ h₃
   smtCongr [h₁, h₂, h₃]
 
