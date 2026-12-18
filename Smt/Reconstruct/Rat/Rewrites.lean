@@ -65,16 +65,16 @@ theorem eq_conflict {t : Int} {c : Rat} (hcc : ((c.floor : Rat) =ᵇ c) =ᵇ fal
         · exact Rat.cast_le2 htcf
       simp_all [Rat.lt_irrefl]
 
-set_option warn.sorry false in
+/-- If `c : Rat` is not an integer and `cc = c.floor + 1`, then an integer `t` satisfies
+`(t : Rat) ≥ c` if and only if `t ≥ cc`. -/
 theorem geq_tighten {t : Int} {c : Rat} {cc : Int}
     (hc : ((c.floor : Rat) =ᵇ c) =ᵇ false) (hcc : cc =ᵇ (c.floor + 1)) :
     ((t : Rat).bge c) =ᵇ (t.bge cc) := by
   apply Bool.eq.of_eq
   have hcc := (Bool.eq.to_eq hcc)
-  have Int.floor_lt {z : Int} {a : Rat} : a.floor < z ↔ a < ↑z := sorry
   apply Bool.eq_iff_iff.mpr
   rw [Rat.bge_eq_true, Int.bge_eq_true]
-  simp only [hcc, ge_iff_le, Rat.le_iff_eq_or_lt, ← Int.floor_lt]
+  simp only [hcc, ge_iff_le, Rat.le_iff_eq_or_lt, ← Rat.floor_lt_iff]
   have h : ↑t ≠ c := by
     simpa [decide_eq_false_iff_not] using (Bool.eq.to_eq (eq_conflict (t := t) hc))
   apply Iff.intro <;> intro hct
@@ -84,18 +84,27 @@ theorem geq_tighten {t : Int} {c : Rat} {cc : Int}
 
 -- Absolute value comparisons
 
-set_option warn.sorry false in
+/-- Two rationals `x` and `y` have equal absolute values if and only if `x = y` or `x = -y`. -/
 theorem abs_eq : (x.abs =ᵇ y.abs) =ᵇ ((x =ᵇ y) || (x =ᵇ -y)) := by
   apply Bool.eq.of_eq
   apply Bool.eq_iff_iff.mpr
   simp only [decide_eq_true_eq, Bool.or_eq_true]
-  cases hx : decide (x < 0) <;> cases hy : decide (y < 0) <;> simp_all [Rat.abs] <;> sorry
+  rw [Smt.Reconstruct.Rat.abs_eq (Rat.abs_nonneg y)]
+  cases Rat.le_total (a := 0) (b := y) with
+  | inl hy => rw [Rat.abs_of_nonneg hy]
+  | inr hy => rw [Rat.abs_of_nonpos hy, Rat.neg_neg, Or.comm]
 
-set_option warn.sorry false in
+/-- Case-splitting characterization of `x.abs > y.abs` over the signs of `x` and `y`. -/
 theorem abs_gt : Bool.eq (x.abs.bgt y.abs)
     (bif x.bge 0 then bif y.bge 0 then x.bgt y else x.bgt (-y) else bif y.bge 0 then (-x).bgt y else (-x).bgt (-y)) := by
   apply Bool.eq.of_eq
-  sorry
+  cases hx : x.bge 0 <;> cases hy : y.bge 0 <;> simp only [Bool.cond_true, Bool.cond_false] <;>
+    simp only [Rat.bge_eq_true, Rat.bge_eq_false, ge_iff_le] at hx hy
+  · rw [Rat.abs_of_nonpos (Rat.le_of_lt (Rat.not_le.mp hx)),
+      Rat.abs_of_nonpos (Rat.le_of_lt (Rat.not_le.mp hy))]
+  · rw [Rat.abs_of_nonpos (Rat.le_of_lt (Rat.not_le.mp hx)), Rat.abs_of_nonneg hy]
+  · rw [Rat.abs_of_nonneg hx, Rat.abs_of_nonpos (Rat.le_of_lt (Rat.not_le.mp hy))]
+  · rw [Rat.abs_of_nonneg hx, Rat.abs_of_nonneg hy]
 
 -- ITE lifting
 
