@@ -14,22 +14,10 @@ public import Smt.Attribute
 public meta import Smt.Attribute
 public import Smt.Translate.Term
 public meta import Smt.Translate.Term
+public import Smt.Util
+public meta import Smt.Util
 
 public meta section
-
-/-- Return true iff `e` contains a free variable which satisfies `p`. -/
-@[inline] private def Lean.Expr.hasAnyFVar' [Monad m] (e : Expr) (p : FVarId → m Bool) : m Bool :=
-  let rec @[specialize] visit (e : Expr) := do if !e.hasFVar then return false else
-    match e with
-    | Expr.forallE _ d b _   => return (← visit d) || (← visit b)
-    | Expr.lam _ d b _       => return (← visit d) || (← visit b)
-    | Expr.mdata _ e         => visit e
-    | Expr.letE _ t v b _    => return (← visit t) || (← visit v) || (← visit b)
-    | Expr.app f a           => return (← visit f) || (← visit a)
-    | Expr.proj _ _ e        => visit e
-    | Expr.fvar fvarId       => p fvarId
-    | _                      => return false
-  visit e
 
 namespace Smt
 
@@ -106,18 +94,43 @@ def withCache (k : Translator) (e : Expr) : TranslationM (Option Term) := do
     }
     return ret?
 
+/-- Return `true` iff `e` contains a free variable or constant whose emitted SMT-LIB symbol
+equals `name`. -/
+private def exprUsesSmtName (e : Expr) (name : String) : TranslationM Bool :=
+  visit e
+where
+  visit : Expr → TranslationM Bool
+    | Expr.forallE _ d b _ => return (← visit d) || (← visit b)
+    | Expr.lam _ d b _     => return (← visit d) || (← visit b)
+    | Expr.mdata _ e       => visit e
+    | Expr.letE _ t v b _  => return (← visit t) || (← visit v) || (← visit b)
+    | Expr.app f a         => return (← visit f) || (← visit a)
+    | Expr.proj _ _ e      => visit e
+    | Expr.fvar fvarId     => do
+      let st ← get
+      let fvName ←
+        if st.localFVars.contains fvarId then
+          pure (← fvarId.getUserName).toString
+        else
+          match st.uniqueFVarNames[fvarId]? with
+          | some n => pure n
+          | none   => pure (← fvarId.getUserName).toString
+      return fvName == name
+    | Expr.const nm _      => return nm.toString == name
+    | _                    => return false
+
 def withScopedName (n : Name) (b : Expr) (k : Name → TranslationM α) : TranslationM α := do
-  let state ← get
+  let scopedNamesBefore := (← get).scopedNames
   let mut n' := n
-  let mut scopedNames := state.scopedNames
-  while ← b.hasAnyFVar' (·.getUserName >>= (return · == n')) do
+  let mut scopedNames := scopedNamesBefore
+  while (← exprUsesSmtName b n'.toString) || Util.smtConsts.contains n'.toString do
     let i := scopedNames.getD n 1
     n' := n.appendIndexAfter i
     scopedNames := scopedNames.insert n (i + 1)
-  set { state with scopedNames := scopedNames }
-  let k := k n'
-  set state
-  k
+  modify fun s => { s with scopedNames := scopedNames }
+  let res ← k n'
+  modify fun s => { s with scopedNames := scopedNamesBefore }
+  return res
 
 mutual
 
@@ -167,7 +180,7 @@ partial def applyTranslators? : Translator := withCache fun e => do
           return arrowT (← applyTranslators! t) tmB
         else
           return forallT n.toString (← applyTranslators! t) tmB
-      | letE n t v b true =>
+      | letE n t v b true => withScopedName n b fun n => do
         let tmB ← Meta.withLetDecl n t v (translateBody b)
         return letT n.toString (← applyTranslators! v) tmB
       | mdata _ e => go ts e
