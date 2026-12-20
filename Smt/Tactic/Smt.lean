@@ -74,14 +74,62 @@ inductive Result where
   | unsat (mvs : List MVarId) (usedHints : Array Expr)
   | unknown (reason : String)
 
-def genUniqueFVarNames : MetaM (Std.HashMap FVarId String × Std.HashMap String Expr) := do
+private def collectConstExprs (e : Expr) (acc : Std.HashMap String Expr) : Std.HashMap String Expr :=
+  visit e acc
+where
+  visit : Expr → Std.HashMap String Expr → Std.HashMap String Expr
+    | .forallE _ d b _, acc => visit b (visit d acc)
+    | .lam _ d b _, acc     => visit b (visit d acc)
+    | .mdata _ e, acc       => visit e acc
+    | .letE _ t v b _, acc  => visit b (visit v (visit t acc))
+    | .app f a, acc         => visit a (visit f acc)
+    | .proj _ _ e, acc      => visit e acc
+    | e@(.const nm _), acc  =>
+      let s := nm.toString
+      if acc.contains s then acc else acc.insert s e
+    | _, acc                => acc
+
+private def collectQueryConsts (hs : Array Expr) : MetaM (Std.HashMap String Expr) := do
+  let mut acc : Std.HashMap String Expr := {}
   let lCtx ← getLCtx
+  for decl in lCtx do
+    acc := collectConstExprs decl.type acc
+    if let some val := decl.value? then
+      acc := collectConstExprs val acc
+  for h in hs do
+    acc := collectConstExprs h acc
+    acc := collectConstExprs (← Meta.inferType h) acc
+    if let .const nm _ := h then
+      if !(Lean.wasOriginallyTheorem (← getEnv) nm) then
+        if let some eqnThm ← Meta.getUnfoldEqnFor? (nonRec := true) nm then
+          if let some info := (← getEnv).find? eqnThm then
+            acc := collectConstExprs info.type acc
+  return acc
+
+def genUniqueFVarNames (reservedConsts : Std.HashMap String Expr := {}) :
+    MetaM (Std.HashMap FVarId String × Std.HashMap String Expr) := do
+  let origLCtx ← getLCtx
   let st : NameSanitizerState := { options := {}}
-  let (lCtx, _) := (lCtx.sanitizeNames st).run
-  return lCtx.getFVarIds.foldl (init := ({}, {})) fun (m₁, m₂) fvarId =>
-    let m₁ := m₁.insert fvarId (lCtx.getRoundtrippingUserName? fvarId).get!.toString
-    let m₂ := m₂.insert (lCtx.getRoundtrippingUserName? fvarId).get!.toString (.fvar fvarId)
-    (m₁, m₂)
+  let (lCtx, _) := (origLCtx.sanitizeNames st).run
+  let mut usedNames : Std.HashSet String :=
+    reservedConsts.fold (init := {}) fun s k _ => s.insert k
+  let mut m₁ : Std.HashMap FVarId String := {}
+  let mut m₂ : Std.HashMap String Expr := {}
+  for fvarId in lCtx.getFVarIds do
+    let base := (lCtx.getRoundtrippingUserName? fvarId).get!
+    let mut cand := base
+    let mut i := 1
+    while usedNames.contains cand.toString do
+      cand := base.appendIndexAfter i
+      i := i + 1
+    let nm := cand.toString
+    usedNames := usedNames.insert nm
+    m₁ := m₁.insert fvarId nm
+    m₂ := m₂.insert nm (.fvar fvarId)
+  for (nm, e) in reservedConsts do
+    if !m₂.contains nm && !Util.smtConsts.contains nm && (origLCtx.findFromUserName? nm.toName).isSome then
+      m₂ := m₂.insert nm e
+  return (m₁, m₂)
 
 def prepareSmtQuery (hs : List Expr) (fvNames : Std.HashMap FVarId String) : MetaM (List Command) := do
   Query.generateQuery hs fvNames
@@ -103,7 +151,8 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
   let ⟨map, hs₁, mv₁⟩ ← Preprocess.applySteps mv₀ hs steps
   mv₁.withContext do
   -- 3. Generate the SMT query.
-  let (fvNames₁, fvNames₂) ← genUniqueFVarNames
+  let reservedConsts ← collectQueryConsts hs₁
+  let (fvNames₁, fvNames₂) ← genUniqueFVarNames reservedConsts
   let cmds ← prepareSmtQuery hs₁.toList fvNames₁
   let cmds := .setLogic "ALL" :: cmds
   if cfg.showQuery then
