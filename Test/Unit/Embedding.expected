@@ -15,14 +15,26 @@ Try this:
 Test/Unit/Embedding.lean:309:2: error: [poly_norm] expected a rational number, got x.7407
 Map: []
 Map: []
-goal: ∃ x, (∃ a b, x = ↑a / ↑b) ∧ ((∃ a b, x = ↑a / ↑b) → x = 0)
+goal: (Bool.exists fun x =>
+    (Bool.exists fun a => Bool.exists fun b => Bool.eq x (↑a / ↑b)) &&
+      (Bool.exists fun a => Bool.exists fun b => Bool.eq x (↑a / ↑b)).imp (Bool.eq x 0)) =
+  true
 
 query:
 (set-logic ALL)
 (assert (not (exists ((x Real)) (and (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (=> (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (= x 0.0))))))
 (check-sat)
 Test/Unit/Embedding.lean:317:30: error: unsolved goals
-⊢ ∃ x, (∃ a b, x = ↑a / ↑b) ∧ ((∃ a b, x = ↑a / ↑b) → x = 0)
+⊢ (Bool.exists fun x =>
+      (Bool.exists fun a => Bool.exists fun b => Bool.eq x (↑a / ↑b)) &&
+        (Bool.exists fun a => Bool.exists fun b => Bool.eq x (↑a / ↑b)).imp (Bool.eq x 0)) =
+    true
+Test/Unit/Embedding.lean:330:37: warning: Variable name `h` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _h
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
 goal: ∃ n, f n ≥ n
 
 query:
@@ -51,11 +63,11 @@ goal: ∃ x ≥ 0, p x
 
 query:
 (set-logic ALL)
-(declare-const x Real)
-(assert (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))))
-(declare-fun f (Real) Bool)
-(assert (f x))
-(assert (not (exists ((x Real)) (and (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (=> (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (and (<= 0.0 x) (f x)))))))
+(declare-const w Real)
+(assert (exists ((a Int)) (exists ((b Int)) (= w (/ (to_real a) (to_real b))))))
+(declare-fun p (Real) Bool)
+(assert (p w))
+(assert (not (exists ((x Real)) (and (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (=> (exists ((a Int)) (exists ((b Int)) (= x (/ (to_real a) (to_real b))))) (and (<= 0.0 x) (p x)))))))
 (check-sat)
 Test/Unit/Embedding.lean:351:67: error: unsolved goals
 p : ℚ → Prop
@@ -91,5 +103,11 @@ Test/Unit/Embedding.lean:373:3: warning: Variable name `st_leader` is not explic
 
 Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
   [apply] _st_leader
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+Test/Unit/Embedding.lean:387:96: warning: Variable name `h` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _h
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`

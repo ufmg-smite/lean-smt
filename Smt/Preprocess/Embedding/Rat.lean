@@ -9,6 +9,10 @@ module
 
 public import Mathlib.Algebra.Order.Archimedean.Real.Basic
 public import Smt.Preprocess.Embedding.Attribute
+public import Smt.Reconstruct.Bool.Core
+public import Smt.Reconstruct.Real.Core
+public import Smt.Reconstruct.Quant.Lemmas
+public import Smt.Reconstruct.Bool.Lemmas
 
 -- Note: not `@[expose]`d; nothing here needs to unfold downstream, and exposing the `simproc`
 -- below would forbid it from using the `private` helper in this module.
@@ -67,29 +71,39 @@ theorem Real.ratCast_ite [Decidable c] {t e : Rat} :
     (if c then t else e : Rat) = (if c then t else e : Real) :=
   apply_ite Rat.cast c t e
 
-@[embedding ↓ ←]
-theorem Real.ratCast_eq {p q : Rat} : (p : Real) = q ↔ p = q :=
-  Rat.cast_inj
+@[embedding ↓]
+theorem Real.ratCast_cond {c : Bool} {t e : Rat} : ((bif c then t else e) : Rat) = ((bif c then t else e) : Real) := by
+  cases c <;> rfl
 
-@[embedding ↓ ←]
-theorem Real.cast_ne {p q : Rat} : (p : Real) ≠ q ↔ p ≠ q := by
-  simp only [ne_eq, Rat.cast_inj]
+/-! Comparisons of rationals are decided as comparisons of their casts. They take precedence over
+the Boolean comparisons of rationals of `Smt.Preprocess.Embedding.Prop.Rat`. -/
 
-@[embedding ↓ ←]
-theorem Real.cast_le {p q : Rat} : (p : Real) ≤ q ↔ p ≤ q :=
-  Rat.cast_le
+section
 
-@[embedding ↓ ←]
-theorem Real.cast_lt {p q : Rat} : (p : Real) < q ↔ p < q :=
-  Rat.cast_lt
+variable {p q : Rat}
 
-@[embedding ↓ ←]
-theorem Real.cast_ge {p q : Rat} : (p : Real) ≥ q ↔ p ≥ q := by
-  simp only [ge_iff_le, Rat.cast_le]
+open scoped Smt in
+@[embedding ↓ high] theorem decide_rat_eq_real {h : Decidable (p = q)} :
+    @decide (p = q) h = ((p : Real) =ᵇ (q : Real)) :=
+  decide_eq_decide.mpr Rat.cast_inj.symm
+@[embedding ↓ high] theorem decide_rat_ne_real {h : Decidable (p ≠ q)} :
+    @decide (p ≠ q) h = Bool.ne (p : Real) (q : Real) :=
+  (@decide_not (p = q) inferInstance h).trans
+    (congrArg not (decide_eq_decide.mpr Rat.cast_inj.symm))
+@[embedding ↓ high] theorem decide_rat_lt_real {h : Decidable (p < q)} :
+    @decide (p < q) h = (p : Real).blt (q : Real) :=
+  decide_eq_decide.mpr Rat.cast_lt.symm
+@[embedding ↓ high] theorem decide_rat_le_real {h : Decidable (p ≤ q)} :
+    @decide (p ≤ q) h = (p : Real).ble (q : Real) :=
+  decide_eq_decide.mpr Rat.cast_le.symm
+@[embedding ↓ high] theorem decide_rat_gt_real {h : Decidable (p > q)} :
+    @decide (p > q) h = (p : Real).bgt (q : Real) :=
+  decide_eq_decide.mpr Rat.cast_lt.symm
+@[embedding ↓ high] theorem decide_rat_ge_real {h : Decidable (p ≥ q)} :
+    @decide (p ≥ q) h = (p : Real).bge (q : Real) :=
+  decide_eq_decide.mpr Rat.cast_le.symm
 
-@[embedding ↓ ←]
-theorem Real.cast_gt {p q : Rat} : (p : Real) > q ↔ p > q := by
-  simp only [gt_iff_lt, Rat.cast_lt]
+end
 
 attribute [embedding ↓] Rat.cast_intCast
 
@@ -123,55 +137,77 @@ theorem Real.cast_toRat {x : Real} (h : ∃ a b : Int, x = a / b) : (x.toRat : R
     Exists.choose_spec (Exists.choose_spec h)
   simp [Real.toRat, h, ← hab]
 
+open scoped Smt
+
+/-- The guard of a real `x` that is a rational, as a Boolean formula: SMT-LIB's
+`(exists ((a Int) (b Int)) (= x (/ a b)))`. -/
+theorem exists_div_of_bool {x : Real}
+    (h : Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b) :
+    ∃ a b : Int, x = a / b := by
+  simpa [Bool.eq] using h
+
+theorem bool_of_exists_div {x : Real} (h : ∃ a b : Int, x = a / b) :
+    Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b := by
+  simpa [Bool.eq] using h
+
+theorem bool_exists_div (x : Rat) :
+    Bool.exists fun a : Int => Bool.exists fun b : Int => (x : Real) =ᵇ a / b := by
+  simpa [Bool.eq] using Real.cast_exists_num_den x
+
 open Classical in
 @[embedding ↓ low]
-theorem Real.cast_toRat' {x : Real} : x.toRat = if ∃ a b : Int, x = a / b then x else 0 := by
+theorem Real.cast_toRat' {x : Real} :
+    x.toRat = (bif Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b then x else 0) := by
   by_cases h : ∃ a b : Int, x = a / b
-  · simp only [h, ↓reduceIte]
-    rewrite (occs := .neg [1]) [h.choose_spec.choose_spec]
+  · have hb : (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b) = true := by
+      simpa [Bool.eq] using h
+    rw [hb, Bool.cond_true]
+    exact Real.cast_toRat h
+  · have hb : (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b) = false := by
+      simpa [Bool.eq] using h
+    rw [hb, Bool.cond_false]
     simp [Real.toRat, h]
-  · simp [Real.toRat, h]
+
+/-! Quantifiers over rationals in Boolean formulas range over the reals that satisfy the guard. -/
+
+@[embedding ↓]
+theorem bool_forall_rat {p : Rat → Bool} :
+    Bool.forall p = Bool.forall fun x : Real =>
+      (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b).imp (p x.toRat) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.forall_eq_true, Bool.imp_eq_true]
+  constructor
+  · intro h x _; exact h x.toRat
+  · intro h x; have hx := h x (bool_exists_div x); rwa [Real.toRat_eq] at hx
+
+@[embedding ↓]
+theorem bool_exists_rat {p : Rat → Bool} :
+    Bool.exists p = Bool.exists fun x : Real =>
+      (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b) &&
+        (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b).imp (p x.toRat) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.exists_eq_true, Bool.and_eq_true, Bool.imp_eq_true]
+  constructor
+  · intro ⟨x, hx⟩
+    exact ⟨x, by simpa only [Bool.exists_eq_true] using bool_exists_div x,
+      fun _ => by rwa [Real.toRat_eq]⟩
+  · intro ⟨x, hx₀, hx⟩; exact ⟨x.toRat, hx hx₀⟩
+
+/-! The variables of rationals and of functions to and from rationals become reals, with the guards
+of rationals. -/
 
 @[embedding ↓]
 theorem forall_rat_as_real {p : Rat → Prop} :
-    (∀ x : Rat, p x) ↔ (∀ x : Real, (∃ a b : Int, x = a / b) → p x.toRat) := by
+    (∀ x : Rat, p x) ↔
+    (∀ x : Real, (Bool.exists fun a : Int => Bool.exists fun b : Int => x =ᵇ a / b) →
+      p x.toRat) := by
   constructor
   · intro h x hx
     apply h
   · intro h x
-    have hx := h x (Real.cast_exists_num_den x)
+    have hx := h x (bool_exists_div x)
     rewrite [Real.toRat_eq] at hx
     exact hx
-
--- This theorem is similar to the one below, but it does not have the implication in the
--- conclusion of the right-hand side, which (while redundant) helps the simplifier in
--- eliminating `Int.toNat` calls.
-theorem exists_rat_as_real {p : Rat → Prop} :
-    (∃ x : Rat, p x) ↔ (∃ x : Real, (∃ a b : Int, x = a / b) ∧ p x.toRat) := by
-  constructor
-  · intro ⟨x, hx⟩
-    exists x
-    constructor
-    · exact Real.cast_exists_num_den x
-    · rewrite [Real.toRat_eq]
-      exact hx
-  · intro ⟨x, hab, hx⟩
-    exists x.toRat
-
-@[embedding ↓]
-theorem exists_rat_as_real' {p : Rat → Prop} :
-    (∃ x : Rat, p x) ↔ (∃ x : Real, (∃ a b : Int, x = a / b) ∧ ((∃ a b : Int, x = a / b) → p x.toRat)) := by
-  constructor
-  · intro ⟨x, hx⟩
-    exists x
-    constructor
-    · exact Real.cast_exists_num_den x
-    · intro
-      rewrite [Real.toRat_eq]
-      exact hx
-  · intro ⟨x, hab, hx⟩
-    exists x.toRat
-    exact hx hab
 
 namespace Smt.Preprocess.Embedding
 
@@ -232,91 +268,113 @@ theorem forall_rat_in_as_real₅ {p : (α₁ → α₂ → α₃ → α₄ → R
 
 @[embedding ↓]
 theorem forall_rat_out_as_real₁ {p : (α₁ → Rat) → Prop} :
-    (∀ f : α₁ → Rat, p f) ↔ (∀ f : α₁ → Real, (∀ a₁, ∃ a b : Int, f a₁ = a / b) → p fun a₁ => (f a₁).toRat) := by
+    (∀ f : α₁ → Rat, p f) ↔ (∀ f : α₁ → Real, Bool.forall (fun a₁ => Bool.exists fun a : Int => Bool.exists fun b : Int => f a₁ =ᵇ a / b) → p fun a₁ => (f a₁).toRat) := by
   constructor
   · intro h f hf
     apply h
   · intro h f
     have hf := h (fun a₁ => f a₁)
-    simp only [Real.cast_exists_num_den, implies_true, Real.toRat_eq, forall_const] at hf
+    simp only [bool_exists_div, Bool.forall_eq_true, implies_true, Real.toRat_eq, forall_const] at hf
     exact hf
 
 @[embedding ↓]
 theorem forall_rat_out_as_real₂ {p : (α₁ → α₂ → Rat) → Prop} :
-    (∀ f : α₁ → α₂ → Rat, p f) ↔ (∀ f : α₁ → α₂ → Real, (∀ a₁ a₂, ∃ a b : Int, f a₁ a₂ = a / b) → p fun a₁ a₂ => (f a₁ a₂).toRat) := by
+    (∀ f : α₁ → α₂ → Rat, p f) ↔ (∀ f : α₁ → α₂ → Real, Bool.forall (fun a₁ => Bool.forall (fun a₂ => Bool.exists fun a : Int => Bool.exists fun b : Int => f a₁ a₂ =ᵇ a / b)) → p fun a₁ a₂ => (f a₁ a₂).toRat) := by
   constructor
   · intro h f hf
     apply h
   · intro h f
     have hf := h (fun a₁ a₂ => f a₁ a₂)
-    simp only [Real.cast_exists_num_den, implies_true, Real.toRat_eq, forall_const] at hf
+    simp only [bool_exists_div, Bool.forall_eq_true, implies_true, Real.toRat_eq, forall_const] at hf
     exact hf
 
 @[embedding ↓]
 theorem forall_rat_out_as_real₃ {p : (α₁ → α₂ → α₃ → Rat) → Prop} :
-    (∀ f : α₁ → α₂ → α₃ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → Real, (∀ a₁ a₂ a₃, ∃ a b : Int, f a₁ a₂ a₃ = a / b) → p fun a₁ a₂ a₃ => (f a₁ a₂ a₃).toRat) := by
+    (∀ f : α₁ → α₂ → α₃ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → Real, Bool.forall (fun a₁ => Bool.forall (fun a₂ => Bool.forall (fun a₃ => Bool.exists fun a : Int => Bool.exists fun b : Int => f a₁ a₂ a₃ =ᵇ a / b))) → p fun a₁ a₂ a₃ => (f a₁ a₂ a₃).toRat) := by
   constructor
   · intro h f hf
     apply h
   · intro h f
     have hf := h (fun a₁ a₂ a₃ => f a₁ a₂ a₃)
-    simp only [Real.cast_exists_num_den, implies_true, Real.toRat_eq, forall_const] at hf
+    simp only [bool_exists_div, Bool.forall_eq_true, implies_true, Real.toRat_eq, forall_const] at hf
     exact hf
 
 @[embedding ↓]
 theorem forall_rat_out_as_real₄ {p : (α₁ → α₂ → α₃ → α₄ → Rat) → Prop} :
-    (∀ f : α₁ → α₂ → α₃ → α₄ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → α₄ → Real, (∀ a₁ a₂ a₃ a₄, ∃ a b : Int, f a₁ a₂ a₃ a₄ = a / b) → p fun a₁ a₂ a₃ a₄ => (f a₁ a₂ a₃ a₄).toRat) := by
+    (∀ f : α₁ → α₂ → α₃ → α₄ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → α₄ → Real, Bool.forall (fun a₁ => Bool.forall (fun a₂ => Bool.forall (fun a₃ => Bool.forall (fun a₄ => Bool.exists fun a : Int => Bool.exists fun b : Int => f a₁ a₂ a₃ a₄ =ᵇ a / b)))) → p fun a₁ a₂ a₃ a₄ => (f a₁ a₂ a₃ a₄).toRat) := by
   constructor
   · intro h f hf
     apply h
   · intro h f
     have hf := h (fun a₁ a₂ a₃ a₄ => f a₁ a₂ a₃ a₄)
-    simp only [Real.cast_exists_num_den, implies_true, Real.toRat_eq, forall_const] at hf
+    simp only [bool_exists_div, Bool.forall_eq_true, implies_true, Real.toRat_eq, forall_const] at hf
     exact hf
 
 @[embedding ↓]
 theorem forall_rat_out_as_real₅ {p : (α₁ → α₂ → α₃ → α₄ → Rat) → Prop} :
-    (∀ f : α₁ → α₂ → α₃ → α₄ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → α₄ → Real, (∀ a₁ a₂ a₃ a₄, ∃ a b : Int, f a₁ a₂ a₃ a₄ = a / b) → p fun a₁ a₂ a₃ a₄ => (f a₁ a₂ a₃ a₄).toRat) := by
+    (∀ f : α₁ → α₂ → α₃ → α₄ → Rat, p f) ↔ (∀ f : α₁ → α₂ → α₃ → α₄ → Real, Bool.forall (fun a₁ => Bool.forall (fun a₂ => Bool.forall (fun a₃ => Bool.forall (fun a₄ => Bool.exists fun a : Int => Bool.exists fun b : Int => f a₁ a₂ a₃ a₄ =ᵇ a / b)))) → p fun a₁ a₂ a₃ a₄ => (f a₁ a₂ a₃ a₄).toRat) := by
   constructor
   · intro h f hf
     apply h
   · intro h f
     have hf := h (fun a₁ a₂ a₃ a₄ => f a₁ a₂ a₃ a₄)
-    simp only [Real.cast_exists_num_den, implies_true, Real.toRat_eq, forall_const] at hf
+    simp only [bool_exists_div, Bool.forall_eq_true, implies_true, Real.toRat_eq, forall_const] at hf
     exact hf
 
 public meta section
 
 open Lean Meta Simp
 
-private def withNewLemmas (xs : Array Expr) (f : SimpM α) : SimpM α := do
-  Simp.withFreshCache do
-    let mut s ← Simp.getSimpTheorems
-    let mut updated := false
-    let ctx ← Simp.getContext
-    for x in xs do
-      if (← isProof x) then
-        s ← s.addTheorem (.fvar x.fvarId!) x (config := ctx.indexConfig)
-        updated := true
-    if updated then
-      Simp.withSimpTheorems s f
-    else
-      f
-
-def isFractional : Expr → Bool
-  | .forallE _ _ b _ => isFractional b
-  | mkApp2 (.const ``Exists [1]) (.const ``Int []) (.lam _ (.const ``Int []) (
-    mkApp2 (.const ``Exists [1]) (.const ``Int []) (.lam _ (.const ``Int []) (
-    mkApp3 (.const ``Eq [1]) (.const ``Real []) _ (mkApp6 (.const ``HDiv.hDiv [0, 0, 0]) ..)) _)) _) =>
+/-- Whether `b` is the guard of a real that is a rational (see `exists_div_of_bool`). -/
+def isRatBaseGuard : Expr → Bool
+  | mkApp2 (.const ``Bool.exists _) (.const ``Int []) (.lam _ _ (
+    mkApp2 (.const ``Bool.exists _) (.const ``Int []) (.lam _ _ (
+    mkApp4 (.const ``Bool.eq _) (.const ``Real []) _ _ (mkApp6 (.const ``HDiv.hDiv _) ..)) _)) _) =>
     true
   | _ => false
 
-def addRealIsFractionalLemma : Simproc := fun e => do
+/-- Whether `b` is the guard of a rational (see `isRatBaseGuard`), `Bool.forall fun a => b'` for a
+guard `b'`, or `g.imp b'` for guards `g` of a rational and `b'`. -/
+partial def isRatGuard (b : Expr) : Bool :=
+  isRatBaseGuard b || match b with
+  | mkApp2 (.const ``Bool.forall _) _ (.lam _ _ b _) => isRatGuard b
+  | mkApp2 (.const ``Bool.imp []) g b => isRatBaseGuard g && isRatGuard b
+  | _ => false
+
+/-- The fact that the proof `h` of `b = true` provides for the guard `b` (see `isRatGuard`):
+`∃ a b : Int, x = a / b`, `∀ a, p a` for `Bool.forall fun a => b'` and the fact `p a` of `b'`, and
+`(∃ a b : Int, x = a / b) → p` for `g.imp b'` and the fact `p` of `b'`. -/
+partial def ratGuardFact (h b : Expr) : MetaM Expr := do
+  match b with
+  | mkApp2 (.const ``Bool.forall [u]) α p@(.lam n _ _ bi) =>
+    withLocalDecl n bi α fun a => do
+      let h' := mkApp4 (.const ``Smt.Reconstruct.Quant.forall_elim [u]) α p h a
+      mkLambdaFVars #[a] (← ratGuardFact h' (p.beta #[a]))
+  | mkApp2 (.const ``Bool.imp []) g b' =>
+    let gFact ← ratGuardFact (← mkFreshExprMVar (← mkEq g (.const ``true []))) g
+    withLocalDeclD `h (← inferType gFact) fun hg => do
+        let hg' ← mkAppM ``bool_of_exists_div #[hg]
+        let h' ← mkAppM ``Smt.Reconstruct.Bool.modus_ponens #[hg', h]
+        mkLambdaFVars #[hg] (← ratGuardFact h' b')
+  | _ => mkAppM ``exists_div_of_bool #[h]
+
+/-- Simplify `q` with the theorem `h`, a fact of a guard. -/
+def withRatGuardFact (h : Expr) (q : Expr) : SimpM Result := do
+  Simp.withFreshCache do
+    let ctx ← Simp.getContext
+    let s ← (← Simp.getSimpTheorems).addTheorem (.other `guard) h (config := ctx.indexConfig)
+    Simp.withSimpTheorems s (simp q)
+
+/-- Simplify the conclusion `q` of an implication `b = true → q` with the fact of the guard `b`
+(see `ratGuardFact`), e.g., to discharge the side condition of `Real.cast_toRat`. -/
+def addRatGuardFact : Simproc := fun e => do
   let .forallE n p q bi := e | return .continue
-  if !isFractional p then return .continue
+  if q.hasLooseBVars then return .continue
   let rp ← simp p
+  let some (_, b, t) := rp.expr.eq? | return .continue
+  if !t.isConstOf ``true || !isRatGuard b then return .continue
   let r ← Meta.withLocalDeclD n rp.expr fun hp => do
-    let rq ← withNewLemmas #[hp] (simp q)
+    let rq ← withRatGuardFact (← ratGuardFact hp b) q
     match rq.proof? with
     | none    => mkImpCongr e rp rq
     | some hq =>
@@ -324,8 +382,23 @@ def addRealIsFractionalLemma : Simproc := fun e => do
       return { expr := .forallE n rp.expr rq.expr bi, proof? := ← mkImpCongrCtx (← rp.getProof) hq }
   return .done r
 
-simproc ↓ [embedding] add_real_is_fractional_lemma (_ → _) :=
-  addRealIsFractionalLemma
+/-- Simplify `q` in the Boolean implication `b.imp q` with the fact of the guard `b`. -/
+def addRatGuardFactImp : Simproc := fun e => do
+  let_expr Bool.imp b q := e | return .continue
+  let rb ← simp b
+  if !isRatGuard rb.expr then return .continue
+  let r ← Meta.withLocalDeclD `h (← mkEq rb.expr (.const ``true [])) fun hb => do
+    let rq ← withRatGuardFact (← ratGuardFact hb rb.expr) q
+    let proof := mkApp6 (.const ``Bool.imp_congr_ctx []) b rb.expr q rq.expr (← rb.getProof)
+      (← mkLambdaFVars #[hb] (← rq.getProof))
+    return { expr := mkApp2 (.const ``Bool.imp []) rb.expr rq.expr, proof? := proof }
+  return .done r
+
+simproc ↓ [embedding] add_rat_guard_fact (_ → _) :=
+  addRatGuardFact
+
+simproc ↓ [embedding] add_rat_guard_fact_imp (Bool.imp _ _) :=
+  addRatGuardFactImp
 
 end
 

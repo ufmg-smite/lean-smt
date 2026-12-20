@@ -13,6 +13,8 @@ https://cvc5.github.io/docs/cvc5-1.0.2/proofs/proof_rules.html#_CPPv4N4cvc58inte
 module
 
 public import Mathlib.Analysis.Complex.Exponential
+public import Smt.Reconstruct.Bool.Core
+public import Smt.Reconstruct.Real.Core
 
 @[expose] public section
 
@@ -25,6 +27,7 @@ theorem arithTransExpZero (t : ℝ) :
   · intro h; simp at h; assumption
 
 theorem arithTransExpZeroEq (t : ℝ) :
-    (t = 0) = (Real.exp t = 1) := propext (arithTransExpZero t)
+    (t =ᵇ 0) =ᵇ (Real.exp t =ᵇ 1) :=
+  Bool.eq.of_decide_iff (arithTransExpZero t)
 
 end Smt.Reconstruct.Real.TransFns

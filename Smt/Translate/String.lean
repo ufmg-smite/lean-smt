@@ -43,11 +43,17 @@ private def mkString : Expr :=
   else
     return none
 
-@[smt_translate] def translateProp : Translator := fun e => do
-  if let some (x, y) := e.ltOf? mkString then
+/-- The Boolean comparisons defined in `Smt.Reconstruct.String.Core`. SMT-LIB has no `str.>` and
+`str.>=`, so `x.bgt y` and `x.bge y` are translated with the arguments swapped. -/
+@[smt_translate] def translateBool : Translator := fun e => do
+  if let some (x, y) := e.app2? `String.blt then
     return mkApp2 (symbolT "str.<") (← applyTranslators! x) (← applyTranslators! y)
-  else if let some (x, y) := e.gtOf? mkString then
-    return mkApp2 (symbolT "str.>") (← applyTranslators! x) (← applyTranslators! y)
+  else if let some (x, y) := e.app2? `String.ble then
+    return mkApp2 (symbolT "str.<=") (← applyTranslators! x) (← applyTranslators! y)
+  else if let some (x, y) := e.app2? `String.bgt then
+    return mkApp2 (symbolT "str.<") (← applyTranslators! y) (← applyTranslators! x)
+  else if let some (x, y) := e.app2? `String.bge then
+    return mkApp2 (symbolT "str.<=") (← applyTranslators! y) (← applyTranslators! x)
   else
     return none
 

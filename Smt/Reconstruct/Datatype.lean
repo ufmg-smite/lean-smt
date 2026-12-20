@@ -9,6 +9,8 @@ module
 
 public import Smt.Reconstruct
 public meta import Smt.Reconstruct
+public import Smt.Reconstruct.Bool.Lemmas
+public meta import Smt.Reconstruct.Bool.Lemmas
 
 public meta section
 
@@ -90,24 +92,55 @@ private def proveConsClash (t s : Expr) : MetaM Expr := do
   let iff_pf ← mkAppM ``Iff.intro #[fwd, bwd]
   mkAppM ``propext #[iff_pf]
 
+/-- A proof of `Bool.eq l r` for `l = Bool.eq t s` and applications `t` and `s` of constructors,
+where `r` is the conjunction of the equalities of their fields, by the injectivity of the
+constructors. Returns `none` if that fails. -/
+private def proveConsEq (l r : Expr) : MetaM (Option Expr) := do
+  let mut thms : SimpTheorems := {}
+  for n in [``decide_eq_true_eq, ``Bool.and_eq_true] do
+    thms ← thms.addConst n
+  let env ← getEnv
+  for c in l.getUsedConstants do
+    if isCtor env c && env.contains (c ++ `injEq) then
+      thms ← thms.addConst (c ++ `injEq)
+  let ctx ← Simp.mkContext {} #[thms]
+  -- `(l = true) ↔ (r = true)`
+  let h ← mkFreshExprMVar (mkApp2 (.const ``Iff []) (← mkEq l (.const ``true [])) (← mkEq r (.const ``true [])))
+  try
+    if let (some mv, _) ← simpTarget h.mvarId! ctx then
+      _ ← mv.apply (.const ``Iff.rfl [])
+    return some (← mkAppM ``Bool.eq.of_iff #[← instantiateMVars h])
+  catch _ =>
+    return none
+where
+  isCtor (env : Environment) (c : Name) : Bool :=
+    match env.find? c with
+    | some (.ctorInfo _) => true
+    | _ => false
+
 def reconstructRewrite (pf : cvc5.Proof) : ReconstructM (Option Expr) := do
   match pf.getRewriteRule! with
   | .MACRO_DT_CONS_EQ
+  | .DT_CONS_EQ
   | .DT_CONS_EQ_CLASH =>
     let result := pf.getResult
-    -- Only handle the "clash" case: (t = s) = false (distinct constructors)
-    if result[1]!.getKind! == .CONST_BOOLEAN && !result[1]!.getBooleanValue! then
-      let sort := result[0]![0]!.getSort!
-      if sort.getKind! == .DATATYPE_SORT && isBuiltinName sort.getDatatype!.getName!.toName then
-        return none
-      let (u, (α : Q(Sort u))) ← reconstructSortLevelAndSort sort
-      let t : Q($α) ← reconstructTerm result[0]![0]!
-      let s : Q($α) ← reconstructTerm result[0]![1]!
-      addTac q(($t = $s) = False) fun mv => do
-        let proof ← mv.withContext (proveConsClash t s)
-        mv.assign proof
-    else
+    let sort := result[0]![0]!.getSort!
+    if sort.getKind! == .DATATYPE_SORT && isBuiltinName sort.getDatatype!.getName!.toName then
       return none
+    if result[1]!.getKind! == .CONST_BOOLEAN && !result[1]!.getBooleanValue! then
+      -- Distinct constructors: `(= (= t s) false)`.
+      let α ← reconstructSort result[0]![0]!.getSort!
+      let t ← reconstructTerm result[0]![0]!
+      let s ← reconstructTerm result[0]![1]!
+      let h := mkApp2 (.const ``of_eq_false []) (← mkEq t s) (← proveConsClash t s)
+      let inst ← Bool.decEqInst α
+      addThm (← reconstructProofType result)
+        (mkAppN (.const ``Bool.decide_eq_false_of_ne [← getLevel α]) #[α, inst, t, s, h])
+    else
+      -- `(= (= (C t₁ … tₙ) (C s₁ … sₙ)) (and (= t₁ s₁) … (= tₙ sₙ)))`
+      let some h ← proveConsEq (← reconstructTerm result[0]!) (← reconstructTerm result[1]!)
+        | return none
+      addThm (← reconstructProofType result) h
   | _ => return none
 
 /-- Build a Lean proof of `¬(t = s)` where `t` and `s` are distinct constructors.
@@ -130,12 +163,14 @@ private def proveDistinctValues (t s : Expr) : MetaM Expr := do
     let sort := pf.getArguments[0]!.getSort!
     if sort.getKind! == .DATATYPE_SORT && isBuiltinName sort.getDatatype!.getName!.toName then
       return none
-    let (u, (α : Q(Sort u))) ← reconstructSortLevelAndSort sort
-    let t : Q($α) ← reconstructTerm pf.getArguments[0]!
-    let s : Q($α) ← reconstructTerm pf.getArguments[1]!
-    addTac q($t ≠ $s) fun mv => do
-      let proof ← mv.withContext (proveDistinctValues t s)
-      mv.assign proof
+    -- `(not (= t s))` is reconstructed as `!decide (t = s)`.
+    let α ← reconstructSort pf.getResult[0]![0]!.getSort!
+    let t ← reconstructTerm pf.getResult[0]![0]!
+    let s ← reconstructTerm pf.getResult[0]![1]!
+    let h ← proveDistinctValues t s
+    let inst ← Bool.decEqInst α
+    addThm (← reconstructProofType pf.getResult)
+      (mkAppN (.const ``Bool.not_decide_eq_of_ne [← getLevel α]) #[α, inst, t, s, h])
   | _ => return none
 
 end Smt.Reconstruct.Datatype

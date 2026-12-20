@@ -12,150 +12,184 @@ public meta import Lean
 public import Qq
 public meta import Qq
 
-public import Smt.Reconstruct.Prop.Core
-public meta import Smt.Reconstruct.Prop.Core
-
-public section
-
-namespace Smt.Reconstruct.UF
-
-theorem ite_congr' {α} [Decidable c₁] [Decidable c₂] {x₁ x₂ y₁ y₂ : α} (h₁ : c₁ = c₂) (h₂ : x₁ = x₂) (h₃ : y₁ = y₂) : ite c₁ x₁ y₁ = ite c₂ x₂ y₂ := by
-  congr
-
-end Smt.Reconstruct.UF
+public import Smt.Reconstruct.Bool.Bridge
+public meta import Smt.Reconstruct.Bool.Bridge
 
 public meta section
+
+/-!
+# Congruence over `Bool.eq`
+
+The proof of an SMT equality `(= a b)` is a proof of `Bool.eq a b`, where equalities of `a b : α`
+are decided by `Smt.Reconstruct.Bool.decEqInst α`, so congruence is proved with the theorems
+`Bool.eq.congr` and friends, instantiated with these instances.
+-/
 
 namespace Smt.Reconstruct.UF
 
 open Lean Elab Tactic
 open Qq
 
-def smtCongrArrow (mv : MVarId) (hs : Array Expr) : MetaM Unit := do
-  let f := fun h₁ h₂ => do
-    let (_, (a₁ : Q(Prop)), (b₁ : Q(Prop))) := (← Meta.inferType h₁).eq?.get!
-    let (_, (a₂ : Q(Prop)), (b₂ : Q(Prop))) := (← Meta.inferType h₂).eq?.get!
-    let h₁ : Q($a₁ = $b₁) ← pure h₁
-    let h₂ : Q($a₂ = $b₂) ← pure h₂
-    return (q(implies_congr $h₁ $h₂))
-  let h ← hs[:hs.size - 1].foldrM f hs[hs.size - 1]!
-  mv.assign h
+/-- A proof of `Bool.eq a a`. -/
+def mkBoolEqRefl (a : Expr) : MetaM Expr := do
+  let α ← Meta.inferType a
+  return mkApp3 (.const ``Bool.eq.refl [← Meta.getLevel α]) α (← Bool.decEqInst α) a
 
-def smtCongrIte (mv : MVarId) (e₁ e₂ : Expr) (hs : Array Expr) : MetaM Unit := do
-  let as₁ := e₁.getAppArgs
-  let as₂ := e₂.getAppArgs
-  let u ← Meta.getLevel as₁[0]!
-  let α : Q(Sort u) ← pure as₁[0]!
-  let (c₁, c₂) : Q(Prop) × Q(Prop) := (as₁[1]!, as₂[1]!)
-  let (_, _) : Q(Decidable $c₁) × Q(Decidable $c₂) := (as₁[2]!, as₂[2]!)
-  let (x₁, x₂) : Q($α) × Q($α) := (as₁[3]!, as₂[3]!)
-  let (y₁, y₂) : Q($α) × Q($α) := (as₁[4]!, as₂[4]!)
-  let h₁ : Q($c₁ = $c₂) ← pure hs[0]!
-  let h₂ : Q($x₁ = $x₂) ← pure hs[1]!
-  let h₃ : Q($y₁ = $y₂) ← pure hs[2]!
-  mv.assign q(ite_congr' (α := $α) $h₁ $h₂ $h₃)
+/-- A proof of `Bool.eq (f a) (g b)` from the proofs `hf` of `Bool.eq f g` and `h` of
+`Bool.eq a b`. -/
+def mkBoolEqCongr (f g a b hf h : Expr) : MetaM Expr := do
+  let fType ← Meta.inferType f
+  let some (α, β) := fType.arrow?
+    | throwError "[smt_congr]: expected a function, got{indentExpr f}"
+  let inst ← Bool.decEqInst fType
+  return mkAppN (.const ``Bool.eq.congr [← Meta.getLevel α, ← Meta.getLevel β])
+    #[α, β, ← Bool.decEqInst α, ← Bool.decEqInst β, a, b, inst, f, g, hf, h]
 
-def smtCongrUF (mv : MVarId) (e₁ e₂ : Expr) (hs : Array Expr) : MetaM Unit := do
-  let n := hs.size
-  let f := e₁.getBoundedAppFn n
-  let hs := (e₁.getBoundedAppArgs n).zip ((e₂.getBoundedAppArgs n).zip hs)
-  let buildProof := fun (f₁, f₂, h₁) (a₁, a₂, h₂) => do
-    let some (α, β) := (← Meta.inferType f₁).arrow? | throwError "[smt_congr]: expected function type"
-    let .sort u ← Meta.inferType α | throwError "[smt_congr]: expected the type of {α} to be a sort"
-    let .sort v ← Meta.inferType β | throwError "[smt_congr]: expected the type of {β} to be a sort"
-    let α : Q(Sort u) ← pure α
-    let β : Q(Sort v) ← pure β
-    let a₁ : Q($α) ← pure a₁
-    let a₂ : Q($α) ← pure a₂
-    let f₁ : Q($α → $β) ← pure f₁
-    let f₂ : Q($α → $β) ← pure f₂
-    let h₁ : Q($f₁ = $f₂) ← pure h₁
-    let h₂ : Q($a₁ = $a₂) ← pure h₂
-    return (q($f₁ $a₁), q($f₂ $a₂), q(congr $h₁ $h₂))
-  let (_, _, h) ← hs.foldlM buildProof (f, f, ← Meta.mkEqRefl f)
-  mv.assign h
+/-- A proof of `Bool.eq (f a) (f b)` from the proof `h` of `Bool.eq a b`. -/
+def mkBoolEqCongrArg (f a b h : Expr) : MetaM Expr := do
+  let some (α, β) := (← Meta.inferType f).arrow?
+    | throwError "[smt_congr]: expected a function, got{indentExpr f}"
+  return mkAppN (.const ``Bool.eq.congrArg [← Meta.getLevel α, ← Meta.getLevel β])
+    #[α, β, ← Bool.decEqInst α, ← Bool.decEqInst β, a, b, f, h]
 
-def smtCongrLeftAssocOp (mv : MVarId) (op : Expr) (hs : Array Expr) : MetaM Unit := do
-  let ((α : Q(Type)), _) := (← Meta.inferType op).arrow?.get!
-  let op : (Q($α → $α → $α)) ← pure op
-  let (_, x₁, x₂) := (← Meta.inferType hs[0]!).eq?.get!
-  let f := fun ((x₁ : Q($α)), (x₂ : Q($α)), (h₁ : Q($x₁ = $x₂))) h₂ => do
-    let (_, (y₁ : Q($α)), (y₂ : Q($α))) := (← Meta.inferType h₂).eq?.get!
-    let h₂ : Q($y₁ = $y₂) ← pure h₂
-    return (q($op $x₁ $y₁), q($op $x₂ $y₂), q(congr (congrArg $op $h₁) $h₂))
-  let (_, _, h) ← hs[1:].foldlM f (x₁, x₂, hs[0]!)
-  mv.assign h
+/-- A proof of `Bool.eq (f a₁ … aₙ) (f b₁ … bₙ)` for the application `l` of `f` to its last
+`hs.size` arguments, where each `hs[i]` is the triple `(aᵢ, bᵢ, hᵢ)` of the reconstructions of
+SMT-LIB arguments and a proof `hᵢ` of `Bool.eq aᵢ bᵢ`. -/
+def smtCongrUF (l : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+  let f := l.getBoundedAppFn hs.size
+  let mut f₁ := f
+  let mut f₂ := f
+  let mut h ← mkBoolEqRefl f
+  for (a₁, a₂, ha) in hs do
+    h ← mkBoolEqCongr f₁ f₂ a₁ a₂ h ha
+    f₁ := .app f₁ a₁
+    f₂ := .app f₂ a₂
+  return h
 
-def smtCongrRightAssocOp (mv : MVarId) (op : Expr) (hs : Array Expr) : MetaM Unit := do
-  let ((α : Q(Type)), _) := (← Meta.inferType op).arrow?.get!
-  let op : (Q($α → $α → $α)) ← pure op
-  let (_, y₁, y₂) := (← Meta.inferType hs[hs.size - 1]!).eq?.get!
-  let f := fun h₁ ((y₁ : Q($α)), (y₂ : Q($α)), (h₂ : Q($y₁ = $y₂))) => do
-    let (_, (x₁ : Q($α)), (x₂ : Q($α))) := (← Meta.inferType h₁).eq?.get!
-    let h₁ : Q($x₁ = $x₂) ← pure h₁
-    return (q($op $x₁ $y₁), q($op $x₂ $y₂), q(congr (congrArg $op $h₁) $h₂))
-  let (_, _, h) ← hs[:hs.size - 1].foldrM f (y₁, y₂, hs[hs.size - 1]!)
-  mv.assign h
+/-- Congruence of the application `l = opₙ₋₁ (… (op₁ x₁ x₂) …) xₙ` of left-associative operators,
+where the `xᵢ` are the first components of the triples `hs` (see `smtCongrUF`). The operators
+`opᵢ` are read off `l`, as they may differ: the instances of `HAppend.hAppend` that concatenate
+bit-vectors depend on their widths. -/
+def smtCongrLeftAssocOp (l : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+  let mut ops := #[]
+  let mut e := l
+  for _ in [1:hs.size] do
+    let .app (.app op e') _ := e
+      | throwError "[smt_congr]: expected an application of a binary operator, got{indentExpr e}"
+    ops := ops.push op
+    e := e'
+  let (x₁, y₁, h₁) := hs[0]!
+  let mut x := x₁
+  let mut y := y₁
+  let mut h := h₁
+  for (op, x₂, y₂, h₂) in ops.reverse.zip (hs.extract 1) do
+    h ← mkBoolEqCongr (.app op x) (.app op y) x₂ y₂ (← mkBoolEqCongrArg op x y h) h₂
+    x := mkApp2 op x x₂
+    y := mkApp2 op y y₂
+  return h
 
-def smtCongr (mv : MVarId) (hs : Array Expr) : MetaM Unit := mv.withContext do
-  let some (_, l, r) := (← mv.getType).eq? | throwError "[smt_congr]: target is not an equality: {← mv.getType}"
-  if l.isArrow then
-    smtCongrArrow mv hs
-  else if l.isAppOf ``ite then
-    smtCongrIte mv l r hs
-  else if isLeftAssocOp l.getAppFn.constName then
-    smtCongrLeftAssocOp mv l.appFn!.appFn! hs
-  else if isRightAssocOp l.getAppFn.constName then
-    smtCongrRightAssocOp mv l.appFn!.appFn! hs
+/-- Congruence of `op x₁ (… (op xₙ₋₁ xₙ))` for the right-associative operator `op`, where the `xᵢ`
+are the first components of the triples `hs` (see `smtCongrUF`). -/
+def smtCongrRightAssocOp (op : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+  let (xₙ, yₙ, hₙ) := hs[hs.size - 1]!
+  let mut x := xₙ
+  let mut y := yₙ
+  let mut h := hₙ
+  for (x₁, y₁, h₁) in hs[:hs.size - 1].toArray.reverse do
+    h ← mkBoolEqCongr (.app op x₁) (.app op y₁) x y (← mkBoolEqCongrArg op x₁ y₁ h₁) h
+    x := mkApp2 op x₁ x
+    y := mkApp2 op y₁ y
+  return h
+
+/-- A proof of `Bool.eq l r` by congruence from the triples `hs` (see `smtCongrUF`). -/
+def smtCongr (l r : Expr) (hs : Array (Expr × Expr × Expr)) : MetaM Expr := do
+  let lp := l.app2? ``Decidable.decide
+  let rq := r.app2? ``Decidable.decide
+  if let (some (p, hp), some (q, hq)) := (lp, rq) then
+    -- Atoms are applications `decide (P a₁ … aₙ)` of Lean predicates `P`.
+    let some (a, b, h) := hs.back? | throwError "[smt_congr]: expected arguments of{indentExpr l}"
+    let pType ← Meta.inferType p.appFn!
+    let some (α, _) := pType.arrow?
+      | throwError "[smt_congr]: expected an application of a predicate, got{indentExpr l}"
+    return mkAppN (.const ``Bool.eq.decide_congr [← Meta.getLevel α])
+      #[α, ← Bool.decEqInst α, a, b, ← Bool.decEqInst pType, p.appFn!, q.appFn!, hp, hq,
+        ← smtCongrUF p.appFn! hs.pop, h]
+  else if isLeftAssocOp l.getAppFn.constName && hs.size > 2 then
+    smtCongrLeftAssocOp l hs
+  else if isRightAssocOp l.getAppFn.constName && hs.size > 2 then
+    smtCongrRightAssocOp l.appFn!.appFn! hs
   else
-    smtCongrUF mv l r hs
+    smtCongrUF l hs
 where
   isLeftAssocOp (n : Name) : Bool :=
-    n == ``HAdd.hAdd || n == ``HSub.hSub || n == ``HMul.hMul || n == ``HDiv.hDiv || n == ``HMod.hMod
+    n == ``HAdd.hAdd || n == ``HSub.hSub || n == ``HMul.hMul || n == ``HDiv.hDiv || n == ``HMod.hMod ||
+    n == ``HAnd.hAnd || n == ``HOr.hOr || n == ``HXor.hXor || n == ``HAppend.hAppend
   isRightAssocOp (n : Name) : Bool :=
-    n == ``And || n == ``Or || n == ``Iff || n == ``XOr
+    n == ``and || n == ``or || n == ``xor || n == ``Bool.imp
 
 namespace Tactic
 
+/-- `smtCongr [h₁, …, hₙ]` proves `Bool.eq l r` by congruence from the hypotheses
+`hᵢ : Bool.eq aᵢ bᵢ` for the arguments of `l` and `r`. -/
 syntax (name := smtCongr) "smtCongr"  ("[" term,* "]")? : tactic
 
-def termToSyntax : Term → TacticM Syntax := fun t => pure t
+/-- The sides of a goal or hypothesis `Bool.eq a b = true`. -/
+def getBoolEq! (e : Expr) : MetaM (Expr × Expr) := do
+  let some (_, lhs, _) := (← instantiateMVars e).eq? | throwNotBoolEq
+  if !lhs.isAppOfArity ``Bool.eq 4 then throwNotBoolEq
+  return (lhs.getArg! 2, lhs.getArg! 3)
+where
+  throwNotBoolEq {α} : MetaM α := throwError "[smtCongr]: expected `Bool.eq a b`, got{indentExpr e}"
 
-def parseSmtCongr : Syntax → TacticM (Array Expr)
-  | `(tactic| smtCongr  [ $[$hs],* ]) => withMainContext do
-    let hs' : Array Syntax ← hs.mapM termToSyntax
-    hs'.mapM (elabTerm · none)
-  | _ => throwError "[smtCongr]: invalid Syntax"
+@[tactic smtCongr] def evalSmtCongr : Tactic := fun stx => withMainContext do
+  let `(tactic| smtCongr [ $[$hs],* ]) := stx | throwError "[smtCongr]: invalid syntax"
+  let hs ← hs.mapM fun h => do
+    let h ← elabTerm h none
+    let (a, b) ← getBoolEq! (← Meta.inferType h)
+    return (a, b, h)
+  let mv ← getMainGoal
+  let (l, r) ← getBoolEq! (← mv.getType)
+  mv.assign (← UF.smtCongr l r hs)
+  replaceMainGoal []
 
-@[tactic smtCongr] def evalSmtCongr : Tactic := fun stx => do
-  let es ← parseSmtCongr stx
-  UF.smtCongr (← getMainGoal) es
-
-example (a b c d : Int) : a = b → c = d → a + c = b + d := by
+example (a b c d : Int) : a =ᵇ b → c =ᵇ d → (a + c) =ᵇ (b + d) := by
   intros h₁ h₂
   smtCongr [h₁, h₂]
 
-example (a b c d e f : Int) : a = b → c = d → e = f → a + c + e = b + d + f := by
+example (a b c d e f : Int) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a + c + e) =ᵇ (b + d + f) := by
   intros h₁ h₂ h₃
   smtCongr [h₁, h₂, h₃]
 
-example (g : Int → Int → Int → Int) (a b c d e f : Int) : a = b → c = d → e = f → g a c e = g b d f := by
+example (a b c d e f : BitVec 8) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a &&& c &&& e) =ᵇ (b &&& d &&& f) := by
   intros h₁ h₂ h₃
   smtCongr [h₁, h₂, h₃]
 
-example (a b c d : Prop) : a = b → c = d → (a ∧ c) = (b ∧ d) := by
-  intros h₁ h₂
+example (a b : BitVec 2) (c d : BitVec 3) (e f : BitVec 4) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a ++ c ++ e) =ᵇ (b ++ d ++ f) := by
+  intros h₁ h₂ h₃
+  smtCongr [h₁, h₂, h₃]
+
+example (g : Int → Int → Int → Int) (a b c d e f : Int) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (g a c e) =ᵇ (g b d f) := by
+  intros h₁ h₂ h₃
+  smtCongr [h₁, h₂, h₃]
+
+example (a b c d e f : Bool) : a =ᵇ b → c =ᵇ d → e =ᵇ f →
+    (a && (c && e)) =ᵇ (b && (d && f)) := by
+  intros h₁ h₂ h₃
+  smtCongr [h₁, h₂, h₃]
+
+example {α : Type} [DecidableEq α] (c₁ c₂ : Bool) (x₁ x₂ y₁ y₂ : α) (h₁ : c₁ =ᵇ c₂)
+    (h₂ : x₁ =ᵇ x₂) (h₃ : y₁ =ᵇ y₂) : (bif c₁ then x₁ else y₁) =ᵇ (bif c₂ then x₂ else y₂) := by
+  smtCongr [h₁, h₂, h₃]
+
+example (a b c d : Int) (h₁ : a =ᵇ b) (h₂ : c =ᵇ d) : (a =ᵇ c) =ᵇ (b =ᵇ d) := by
   smtCongr [h₁, h₂]
 
-example (a b c d e f : Prop) : a = b → c = d → e = f → (a ∧ c ∧ e) = (b ∧ d ∧ f) := by
-  intros h₁ h₂ h₃
-  smtCongr [h₁, h₂, h₃]
-
-example (a b c d e f : Prop) : a = b → c = d → e = f → (a → c → e) = (b → d → f) := by
-  intros h₁ h₂ h₃
-  smtCongr [h₁, h₂, h₃]
-
-example [Decidable c₁] [Decidable c₂] {x₁ x₂ y₁ y₂ : α} (h₁ : c₁ = c₂) (h₂ : x₁ = x₂) (h₃ : y₁ = y₂) : ite c₁ x₁ y₁ = ite c₂ x₂ y₂ := by
-  smtCongr [h₁, h₂, h₃]
+example (p : Int → Int → Prop) [∀ a b, Decidable (p a b)] (a b c d : Int) (h₁ : a =ᵇ b)
+    (h₂ : c =ᵇ d) : decide (p a c) =ᵇ decide (p b d) := by
+  smtCongr [h₁, h₂]
 
 end Smt.Reconstruct.UF.Tactic
