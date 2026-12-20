@@ -19,6 +19,8 @@ namespace Smt
 
 open Lean
 
+-- `UInt16.modn` and `UInt32.modn` are deprecated, so we disable `linter.deprecated` for just `smtConsts`
+set_option linter.deprecated false in
 /-- Constants which SMT knows about and we thus don't want to unfold. -/
 def smtConsts : Std.HashSet Name :=
   List.foldr (fun c s => s.insert c) {}
