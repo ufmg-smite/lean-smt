@@ -7,6 +7,8 @@ Authors: Abdalrhman Mohamed, Tomaz Gomes Mascarenhas
 
 module
 
+public import Smt.Preprocess.ClearUnusedHyps
+public meta import Smt.Preprocess.ClearUnusedHyps
 public import Smt.Preprocess.Embedding
 public meta import Smt.Preprocess.Embedding
 public import Smt.Preprocess.Intros

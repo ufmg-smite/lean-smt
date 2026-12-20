@@ -7,5 +7,9 @@ Authors: Abdalrhman Mohamed
 
 module
 
-public import Smt.Preprocess.Embedding.Bool
-public meta import Smt.Preprocess.Embedding.Bool
+public import Smt.Preprocess.Normalize.Bool
+public meta import Smt.Preprocess.Normalize.Bool
+public import Smt.Reconstruct.Bool
+public meta import Smt.Reconstruct.Bool
+public import Smt.Translate.Bool
+public meta import Smt.Translate.Bool
